@@ -235,6 +235,7 @@ extern unsigned long p_wake_up_process;
 extern unsigned long p_kthread_should_stop;
 extern unsigned long p_kthread_stop;
 extern unsigned long p_msleep_interruptible;   /* blob 类型声明注入 live symtab */
+extern unsigned long p_ktime_get_seconds;      /* 巡检截止判据（uptime 秒） */
 extern unsigned long p_set_cpus_allowed_ptr;   /* kthread 绑核（调度隔离，4.19~6.6 core.c T 段实证） */
 extern unsigned long p_flex_prealloc; /* type_attr_map_array 扩容（policydb_write 序列化安全） */
 extern unsigned long p_flex_get;      /* 新槽定位（导出真函数，4.19 kallsyms T） */

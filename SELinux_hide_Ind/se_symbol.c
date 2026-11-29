@@ -216,6 +216,7 @@ unsigned long p_wake_up_process;
 unsigned long p_kthread_should_stop;
 unsigned long p_kthread_stop;
 unsigned long p_msleep_interruptible;
+unsigned long p_ktime_get_seconds;
 unsigned long p_set_cpus_allowed_ptr;
 unsigned long p_flex_prealloc;
 unsigned long p_flex_get;
@@ -461,6 +462,7 @@ void se_bind_symbols(void)
     p_kthread_should_stop    = se_sym("kthread_should_stop");
     p_kthread_stop           = se_sym("kthread_stop");
     p_msleep_interruptible   = se_sym("msleep_interruptible");  /* ss/hashtab.c 非静态，kallsyms T */
+    p_ktime_get_seconds      = se_sym("ktime_get_seconds");     /* 巡检截止判据，不属任何请求路径 */
     /* set_cpus_allowed_ptr：sched/core.c 全局 T（4.19:1125 / 5.10:2080 /
      * 6.1:2985 / 6.6:3223 实证）。缺符号 = 不绑核，行为同旧版。 */
     p_set_cpus_allowed_ptr   = se_sym("set_cpus_allowed_ptr");
