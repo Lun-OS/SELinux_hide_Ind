@@ -314,6 +314,7 @@ int se_copy_query_allow(se_u32 ssid, se_u32 tsid, se_u32 tclass,
      * 互斥，按存在性选路对 5.6-5.9 同样正确（按版本号分界会错分）。 */
     if (p_sidtab_entry) {
         se_u64 entry;
+        se_u32 type_off = (kver >= SE_KVER_58) ? 16u : 12u;
 
         if (!p_sidtab_entry) {
             QF_FAIL("no-sym-entry");
@@ -321,14 +322,14 @@ int se_copy_query_allow(se_u32 ssid, se_u32 tsid, se_u32 tclass,
         }
         entry = ((se_u64(*)(void *, se_u32))p_sidtab_entry)(L.sidtab, ssid);
         if (!entry || !se_kptr_ok(entry) ||
-            se_kread(&type_s, (void *)(se_ulong)(entry + 16u), 4)) {
+            se_kread(&type_s, (void *)(se_ulong)(entry + type_off), 4)) {
             QF_FAIL("sid-s fail ssid=%u entry=%llx", ssid,
                     (se_u64)entry);
             return 0;
         }
         entry = ((se_u64(*)(void *, se_u32))p_sidtab_entry)(L.sidtab, tsid);
         if (!entry || !se_kptr_ok(entry) ||
-            se_kread(&type_t, (void *)(se_ulong)(entry + 16u), 4)) {
+            se_kread(&type_t, (void *)(se_ulong)(entry + type_off), 4)) {
             QF_FAIL("sid-t fail tsid=%u", tsid);
             return 0;
         }

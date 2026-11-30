@@ -83,10 +83,12 @@ typedef long long se_s64;
  * string_to_context_struct 不再直调 —— 它是依赖面里唯一「同版本号
  * 两种形状」的函数（Android common 把 v4.20 的删参改动带进 4.19；
  * 官方 4.19 全族 6 参，4.19.157 实机按六参递参即 Oops）。装机期解析
- * 统一经 security_secctx_to_secid 委托内核用自己编译的形状调用
- * （3 参，4.19~6.18 函数体 md5 全同）。单一产物覆盖全部版本。
+ * 统一经 security_secctx_to_secid 委托（LSM 包装层，security/security.c；
+ * 3 参签名 4.19~6.18 恒定；其实现 selinux_secctx_to_secid 的 body 在 6.4
+ * 因去 state 分段，但包装层形状不变）。单一产物覆盖全部版本。
  * ------------------------------------------------------------------ */
 #define SE_KVER_510   VERSION(5, 10, 0)
+#define SE_KVER_58    VERSION(5, 8, 0)
 #define SE_KVER_64    VERSION(6, 4, 0)
 #define SE_KVER_613   VERSION(6, 13, 0)
 
@@ -204,7 +206,7 @@ struct se_calib {
     se_u32 sym_num;
     se_u32 nprim[9];
     se_u32 symtab_off;    /* symtab[0] 在 policydb 内偏移 */
-    se_u32 symtab_stride; /* 16 = 4.x 指针形态，24 = 5.9+ 内嵌形态 */
+    se_u32 symtab_stride; /* 16 = 4.x~5.7 指针形态，40 = 5.8（内嵌+FAT hashtab），24 = 5.9+ 内嵌形态 */
     se_u32 avtab_off;     /* te_avtab 在 policydb 内偏移 */
     se_u32 avtab_nel;
     se_u32 rules_ok;
@@ -217,7 +219,7 @@ extern struct se_calib L;
 /* ---------------- 符号槽（定义 se_symbol.c） ---------------- */
 extern unsigned long p_read_policy;
 extern unsigned long p_pdb_read;
-extern unsigned long p_eval_conds;   /* evaluate_cond_nodes（5.10+，复数版） */
+extern unsigned long p_eval_conds;   /* evaluate_cond_nodes（5.7+，复数版；更早用单数版） */
 extern unsigned long p_eval_cond_node; /* evaluate_cond_node（4.19 单数版） */
 extern unsigned long p_kwrite;       /* copy_to_kernel_nofault（门输出写内核页） */
 extern unsigned long p_adenied;      /* avc_denied 最终地址（经 patch_config 链解析） */
@@ -253,7 +255,7 @@ extern unsigned long p_fp_hook;
 extern unsigned long p_strncpy_user;
 extern unsigned long p_sidtab_to_sid;
 extern unsigned long p_sidtab_search;   /* 4.19 sidtab_search（直返 context*） */
-extern unsigned long p_sidtab_entry;    /* 5.10+ sidtab_search_entry */
+extern unsigned long p_sidtab_entry;    /* 5.6+ sidtab_search_entry；5.6/5.7 entry 无 hash（type@+12） */
 extern unsigned long p_secclass_map;    /* 源 A 备用（自证后使用） */
 extern unsigned long p_ksym_each;       /* KP 全表按名遍历（D 段可靠） */
 extern unsigned long p_str2cls;         /* 内核 string_to_security_class（T 段） */

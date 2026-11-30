@@ -402,8 +402,9 @@ int se_locate(void)
  * string_to_context_struct 是依赖面里唯一「同版本号两种形状」的函数
  * （官方 4.19 全族六参；Android common 把 v4.20 的删参改动带进了 4.19，
  * 4.19.157 实机按六参递参即 Oops，见 KPM-4.19实机启动失败日志分析）。
- * 不再直调：security_secctx_to_secid(secdata, seclen, &sid) 三参，
- * 4.19~6.18 函数体 md5 全同（shape_report），内核在
+ * 不再直调：security_secctx_to_secid(secdata, seclen, &sid) 三参（LSM 包装
+ * 层，security/security.c；签名 4.19~6.18 恒定，实现体在 6.4 因去 state
+ * 分段，不影响包装层），内核在
  * security_context_to_sid_core 里用它自己编译的形状调 stc
  * （小米 4.19 services.c:1534）——「几参」问题随直调一起消失。
  * 内核自拷贝串（core 里 kmemdup），不改写调用者内存，传只读串即可。
@@ -433,18 +434,19 @@ int se_ctx_type(const char *s, se_u32 *type_out)
     if (!sid)
         return -2;
 
-    /* sid -> type，按符号存在性分派（两符号互斥，4.19/6.1 实机 kallsyms
-     * 实证；与决策面 se_decision.c 同款读法）：
-     *   5.6+  sidtab_search_entry -> struct sidtab_entry{u32 sid; u32 hash;
-     *         struct context ctx;}                type@entry+16
-     *   <=5.5 sidtab_search -> struct context *    type@ctx+8 */
+    /* sid -> type，按符号存在性分派（两符号互斥，与决策面 se_decision.c
+     * 同款读法）：
+     *   5.8+    sidtab_search_entry -> {u32 sid; u32 hash; context} type@+16
+     *   5.6~5.7 same entry, no hash  -> {u32 sid; context}          type@+12
+     *   <=5.5   sidtab_search       -> struct context *             type@+8 */
     if (p_sidtab_entry) {
         se_u64 entry = ((se_u64(*)(void *, se_u32))p_sidtab_entry)(L.sidtab, sid);
+        se_u32 type_off = (kver >= SE_KVER_58) ? 16u : 12u;
 
         if (!entry || !se_kptr_ok(entry) ||
-            se_kread(&type, (void *)(se_ulong)(entry + 16u), 4))
+            se_kread(&type, (void *)(se_ulong)(entry + type_off), 4))
             return -3;
-        cptr = entry + 8u;      /* struct context 起始 */
+        cptr = entry + (se_u64)(type_off - 8u);      /* struct context 起始 */
     } else if (p_sidtab_search) {
         cptr = ((se_u64(*)(void *, se_u32))p_sidtab_search)(L.sidtab, sid);
 
