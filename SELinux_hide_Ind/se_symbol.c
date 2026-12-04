@@ -338,6 +338,8 @@ unsigned long p_filp_close;
 unsigned long p_kernel_read;
 unsigned long p_sel_read_status;   /* status 冻结 */
 unsigned long p_status_ops;        /* sel_handle_status_ops（r 段数据符号） */
+unsigned long p_status_page_fn;    /* selinux_kernel_status_page（T 段） */
+unsigned long p_page_address;      /* page_address（T 段） */
 
 /* 影子页/坐标系（定义） */
 unsigned long p_sel_load_ops;
@@ -534,6 +536,10 @@ void se_bind_symbols(void)
     p_kernel_read    = se_sym("kernel_read");   /* 改①：批量规则文件读取 */
     p_sel_read_status = se_sym("sel_read_handle_status");   /* status 冻结 */
     p_status_ops      = se_sym("sel_handle_status_ops");    /* fops 数据符号 */
+    /* status 页冻结：把快照写回内核自己的状态页，read/mmap 同源。
+     * 两个符号都是 T 段常驻函数（page_address 导出，status_page 非 static）。 */
+    p_status_page_fn  = se_sym("selinux_kernel_status_page");
+    p_page_address    = se_sym("page_address");
     p_kvfree         = se_sym("kvfree");
     if (!p_kvfree)
         p_kvfree     = p_kfree;

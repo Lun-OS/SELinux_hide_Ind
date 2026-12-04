@@ -425,6 +425,8 @@ void se_uninstall_hook(void);                                /* 卸载还原 bpr
 /* ---------------- se_status.c（status 页冻结） ---------------- */
 extern unsigned long p_sel_read_status;
 extern unsigned long p_status_ops;
+extern unsigned long p_status_page_fn;   /* selinux_kernel_status_page（T 段） */
+extern unsigned long p_page_address;     /* page_address（T 段） */
 int se_status_install(void);
 int se_status_ready(void);
 int se_install_read_gate(void);  /* /policy 读门——特权读策略答副本序列化 */
