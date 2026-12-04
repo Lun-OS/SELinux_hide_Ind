@@ -3,12 +3,12 @@
 #include "sehide.h"
 
 KPM_NAME("SELinux_hide_Ind");
-KPM_VERSION("1.1.2");
+KPM_VERSION("1.1.3");
 KPM_LICENSE("AGPL v3");
 KPM_AUTHOR("Lun.");
 KPM_DESCRIPTION("github@Lun-OS ; Built-in the boot to achieve cleaner SELinux_hide");
 
-static const char *se_ver = "1.1.2";
+static const char *se_ver = "1.1.3";
 
 long sehide_init(const char *args, const char *event, void *__user reserved)
 {
