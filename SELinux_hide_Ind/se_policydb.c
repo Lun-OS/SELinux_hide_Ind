@@ -607,28 +607,187 @@ static void se_eval_conds_419(void *buf)
     }
 }
 
+/* 权限位常量：classmap 顺序，4.19..6.12 一致；仅作副本解析失败时兜底 */
+#define SE_P_READ      (1u << 1)
+#define SE_P_WRITE     (1u << 2)
+#define SE_P_SIGKILL   (1u << 3)
+#define SE_P_GETATTR   (1u << 4)
+#define SE_P_GETOPT    (1u << 15)
+#define SE_P_OPEN      (1u << 18)
+#define SE_P_CONNECTTO (1u << 21)
+#define SE_P_SIGCHLD   (1u << 2)
+#define SE_P_GETPGID   (1u << 11)
+#define SE_P_FD_USE    (1u << 0)
+#define SE_P_EXECUTE   (1u << 14)
+#define SE_P_MAP       (1u << 10)
+
+/* class_datum：value(4) pad(4) comkey(8) comdatum(8) permissions；
+ * common_datum：value(4) pad(4) permissions。4.19..6.12 同一布局，
+ * perm_datum->value 为 bit+1，按名字取位与 classmap 顺序解耦。 */
+#define SE_CD_COM_OFF      16u
+#define SE_CD_PERM_OFF     24u
+#define SE_COMMON_PERM_OFF 8u
+
+static int se_perm_bit_at(void *sym, const char *name, se_u32 *bit)
+{
+    void *d = se_sym_search(sym, name);
+    se_u32 v = 0;
+
+    if (!d || ((se_ulong)d >> 48) != 0xffffull)
+        return -1;
+    if (se_kread(&v, d, 4) || !v || v > 32u)
+        return -2;
+    *bit = v - 1u;
+    return 0;
+}
+
+/* 从副本解析权限集合；只有全部名字命中才返回 0，避免半套权限生效。 */
+static int se_perm_mask_copy(void *pdb, const char *cls, const char **names,
+                             se_u32 n, se_u32 *out)
+{
+    void *sym = (se_u8 *)pdb + L.symtab_off + 1u * L.symtab_stride;
+    void *cd, *com = 0;
+    se_u32 bits = 0, bit, i, found = 0;
+
+    if (!L.symtab_off || !L.symtab_stride || !n)
+        return -1;
+    cd = se_sym_search(sym, cls);
+    if (!cd || ((se_ulong)cd >> 48) != 0xffffull)
+        return -2;
+
+    if (se_kread(&com, (se_u8 *)cd + SE_CD_COM_OFF, 8) ||
+        ((se_ulong)com >> 48) != 0xffffull)
+        com = 0;
+
+    for (i = 0; i < n; i++) {
+        if (!se_perm_bit_at((se_u8 *)cd + SE_CD_PERM_OFF, names[i], &bit)) {
+            bits |= 1u << bit;
+            found++;
+            continue;
+        }
+        if (com && !se_perm_bit_at((se_u8 *)com + SE_COMMON_PERM_OFF,
+                                   names[i], &bit)) {
+            bits |= 1u << bit;
+            found++;
+        }
+    }
+
+    if (found != n)
+        return -3;
+    *out = bits;
+    return 0;
+}
+
+/* 名字按字面量传参、栈上收集：不建静态指针表。 */
+static void se_stamp_add(void *pdb, se_u32 src, se_u32 tgt, const char *cls,
+                         se_u32 fallback, const char *p0, const char *p1,
+                         const char *p2, const char *p3, const char *p4)
+{
+    const char *names[5];
+    se_u32 cv = 0, bits = 0, n = 0, i;
+
+    if (!src || !tgt)
+        return;
+    if (se_class_val_at(pdb, cls, &cv) || !cv)
+        return;
+
+    names[0] = p0; names[1] = p1; names[2] = p2; names[3] = p3; names[4] = p4;
+    for (i = 0; i < 5u && names[i]; i++)
+        n++;
+
+    if (!n) {
+        se_add_allow_at(pdb, src, tgt, cv, fallback);
+        return;
+    }
+    if (se_perm_mask_copy(pdb, cls, names, n, &bits)) {
+        bits = fallback;
+        pr_info("sehide: stamp %s mask fallback\n", cls);
+    }
+    if (bits)
+        se_add_allow_at(pdb, src, tgt, cv, bits);
+}
+
+/* init → 组件域：全类全权（bootstrap 调用方，无更细规则可抄） */
+static void se_stamp_all_classes(void *pdb, se_u32 src, se_u32 tgt)
+{
+    se_u32 ncls = se_sym_nprim(pdb, 1u);
+    se_u32 c;
+
+    if (ncls > 512u)
+        ncls = 512u;
+    for (c = 1; c <= ncls; c++)
+        se_add_allow_at(pdb, src, tgt, c, 0xffffffffu);
+}
+
 static void se_stamp_copy_extras(void *buf, se_u32 comp_type)
 {
     /* inbound 半边盖章（特权 oracle 一致性）—— 与决策面 inbound 语义
-     * 等价：domain(全源)→comp域×白名单六类×全权；文件类刻意不放
+     * 等价：按 KSU 原版规则集逐条授予 domain / init / servicemanager /
+     * logd / hwservicemanager / system_server → 组件域，权限位按名字从
+     * 副本 class/common 表解析，解析失败退回常量。文件类刻意不放
      * （mountinfo 泄露修复语义）。副本私有，非特权零接触。 */
     if (se_decision_ready()) {
-        se_u32 dom = 0;
-        static const char *const ibn[6] = {
-            "process", "fd", "fifo_file", "unix_stream_socket",
-            "memfd_file", "binder",
-        };
+        se_u32 dom = 0, t = 0;
+        se_u32 search = (kver >= SE_KVER_510) ? (1u << 28) : (1u << 23);
 
         if (se_type_val_at(buf, "domain", &dom) == 0 && dom) {
-            se_u32 i;
-
-            for (i = 0; i < 6; i++) {
-                se_u32 cv = 0;
-
-                if (se_class_val_at(buf, ibn[i], &cv) == 0 && cv)
-                    se_add_allow_at(buf, dom, comp_type, cv, 0xffffffffu);
-            }
+            se_stamp_add(buf, dom, comp_type, "process", SE_P_SIGCHLD,
+                         "sigchld", 0, 0, 0, 0);
+            se_stamp_add(buf, dom, comp_type, "fd", SE_P_FD_USE,
+                         "use", 0, 0, 0, 0);
+            se_stamp_add(buf, dom, comp_type, "fifo_file",
+                         SE_P_READ | SE_P_WRITE | SE_P_OPEN | SE_P_GETATTR,
+                         "read", "write", "open", "getattr", 0);
+            se_stamp_add(buf, dom, comp_type, "unix_stream_socket",
+                         SE_P_READ | SE_P_WRITE | SE_P_CONNECTTO |
+                         SE_P_GETOPT | SE_P_GETATTR,
+                         "read", "write", "connectto", "getopt", "getattr");
+            se_stamp_add(buf, dom, comp_type, "memfd_file",
+                         SE_P_EXECUTE | SE_P_MAP | SE_P_READ |
+                         SE_P_WRITE | SE_P_GETATTR,
+                         "execute", "map", "read", "write", "getattr");
+            se_stamp_add(buf, dom, comp_type, "binder", 0xffffffffu,
+                         0, 0, 0, 0, 0);
         }
+
+        t = 0;
+        if (se_type_val_at(buf, "init", &t) == 0 && t)
+            se_stamp_all_classes(buf, t, comp_type);
+
+        t = 0;
+        if (se_type_val_at(buf, "servicemanager", &t) == 0 && t) {
+            se_stamp_add(buf, t, comp_type, "dir", search | SE_P_READ,
+                         "search", "read", 0, 0, 0);
+            se_stamp_add(buf, t, comp_type, "file",
+                         SE_P_OPEN | SE_P_READ, "open", "read", 0, 0, 0);
+            se_stamp_add(buf, t, comp_type, "process", SE_P_GETATTR,
+                         "getattr", 0, 0, 0, 0);
+        }
+
+        t = 0;
+        if (se_type_val_at(buf, "logd", &t) == 0 && t) {
+            se_stamp_add(buf, t, comp_type, "dir", search,
+                         "search", 0, 0, 0, 0);
+            se_stamp_add(buf, t, comp_type, "file",
+                         SE_P_OPEN | SE_P_READ | SE_P_GETATTR,
+                         "open", "read", "getattr", 0, 0);
+        }
+
+        t = 0;
+        if (se_type_val_at(buf, "hwservicemanager", &t) == 0 && t) {
+            se_stamp_add(buf, t, comp_type, "dir", search,
+                         "search", 0, 0, 0, 0);
+            se_stamp_add(buf, t, comp_type, "file",
+                         SE_P_OPEN | SE_P_READ, "open", "read", 0, 0, 0);
+            se_stamp_add(buf, t, comp_type, "process", SE_P_GETATTR,
+                         "getattr", 0, 0, 0, 0);
+        }
+
+        t = 0;
+        if (se_type_val_at(buf, "system_server", &t) == 0 && t)
+            se_stamp_add(buf, t, comp_type, "process",
+                         SE_P_GETPGID | SE_P_SIGKILL,
+                         "getpgid", "sigkill", 0, 0, 0);
     }
 
     /* permissive 位（对象 = 生态组件域；live 零写入） */

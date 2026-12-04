@@ -718,6 +718,10 @@ static int se_aden_replace(void *a0, void *a1, void *a2, void *a3,
     /* 非特权（非 su/comp sid 相关）请求仅此一次分诊判决即透传内核
      * 原版——不查副本、不参与探测计数，放行与否完全由内核判决
      * （时序面 = 一次整数比较）。生态规则收口查询保留在 su/comp 路径。 */
+    /* 快速正例：源侧即 su 域 → 直接翻转，不进入命中判定与后续分支。 */
+    if (g_su_sid && ssid == g_su_sid)
+        goto flip;
+
     if (!se_su_or_comp_hit(ssid, tsid))
         goto orig;
 
@@ -748,12 +752,9 @@ static int se_aden_replace(void *a0, void *a1, void *a2, void *a3,
         }
     }
 
-    /* 副本收口：规则集外的 su/comp 相关请求查生态规则（副本 = 出厂
-     * 基底 + 生态规则 + 引擎盖章；出厂 allow 的请求不会进 denied 收口，
-     * 故查询命中 ⟺ 生态规则新增授权）。查询未就绪/未命中 → orig
-     * （fail-closed 出厂语义）。 */
-    if (se_copy_query_allow(ssid, tsid, tclass, requested))
-        goto flip;
+    /* 规则集外的 su/comp 请求不再查副本：副本盖章与规则集同源，逐位
+     * 结果与上面一致，查询只会多付一次 avtab 走查。未命中按出厂语义
+     * 透传。 */
 
     /* inbound deny 失败路径：判定走 orig（出厂 -EACCES），但调用方
      * avc_audit 用同一栈上 avd 计算 audited = denied & auditdeny
