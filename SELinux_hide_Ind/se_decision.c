@@ -685,6 +685,28 @@ static se_u32 se_ksu_rule_mask(se_u32 ssid, se_u32 tclass)
 }
 
 
+static __attribute__((__noinline__)) int se_aden_slow(void *a0, void *a1, void *a2, void *a3,
+                                                      void *a4, void *a5, void *a6, void *a7, void *a8);
+
+/* 形状无关预筛：ssid/tsid 的候选槽位并集是 {a0,a1,a2}（9S 从槽 1 起，
+ * 8/9B 从槽 0 起），tclass 撞上 sid 只会多走一次慢路径，不会误放行。
+ * 非 su/comp 相关的拒绝在这里一次寄存器比较就透传：不建帧、不落栈、
+ * 不判形状。 */
+static int se_aden_replace(void *a0, void *a1, void *a2, void *a3,
+                           void *a4, void *a5, void *a6, void *a7, void *a8)
+{
+    se_u32 su = g_su_sid, comp = g_comp_sid;
+
+    if (!(su && ((se_u32)(se_u64)a0 == su || (se_u32)(se_u64)a1 == su ||
+                 (se_u32)(se_u64)a2 == su)) &&
+        !(comp && ((se_u32)(se_u64)a0 == comp || (se_u32)(se_u64)a1 == comp ||
+                   (se_u32)(se_u64)a2 == comp)))
+        return ((se_aden_orig_t)(se_u64)se_aden_tramp)
+               (a0, a1, a2, a3, a4, a5, a6, a7, a8);
+
+    return se_aden_slow(a0, a1, a2, a3, a4, a5, a6, a7, a8);
+}
+
 /* avc_denied 收口的 replace。入口按 AAPCS64 接住 9 个参数槽
  * （x0-x7 + 第 9 个栈槽），再按 sehide.h 的静态版本形状表重排：
  *
@@ -697,8 +719,8 @@ static se_u32 se_ksu_rule_mask(se_u32 ssid, se_u32 tclass)
  * 这里只做 ABI 重排，不做任何形状探测。分支顺序：相关性分诊放最前
  * —— 非 su/comp 相关请求透传（见下）；放行判据 = KSU 原版规则集的
  * sid/类型匹配（详见 KSU 规则集段注释），uid 不参与本层任何判定。 */
-static int se_aden_replace(void *a0, void *a1, void *a2, void *a3,
-                           void *a4, void *a5, void *a6, void *a7, void *a8)
+static __attribute__((__noinline__)) int se_aden_slow(void *a0, void *a1, void *a2, void *a3,
+                                                      void *a4, void *a5, void *a6, void *a7, void *a8)
 {
     void *v[9];
     enum se_aden_shape sh = se_kver_aden();

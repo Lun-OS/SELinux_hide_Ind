@@ -21,6 +21,7 @@ static se_u8 g_frozen[20];
 static int g_status_ready;
 static void *g_read_slot;
 static void *g_orig_status_read;
+static void *g_status_va;
 
 /*
  * 读 live status 节点的 20 字节原文（filp_open + kernel_read）。
@@ -49,11 +50,13 @@ static int se_read_status_snapshot(se_u8 *buf)
 }
 
 /*
- * 把 g_frozen 写回内核状态页。
+ * 解析状态页的线性地址。
+ * selinux_kernel_status_page() 只分配一次且从不释放（status.c），
+ * page_address() 的结果随之固定，解析一次即可缓存。
  * 6.6 起 selinux_kernel_status_page() 取消 selinux_state 参数（state 全局
  * 单例化），之前版本要传 &selinux_state。
  */
-static int se_status_page_write(void)
+static int se_status_page_resolve(void)
 {
     void *page, *va;
 
@@ -72,6 +75,30 @@ static int se_status_page_write(void)
     va = ((void *(*)(const void *))p_page_address)(page);
     if (!va)
         return -4;
+
+    g_status_va = va;
+    return 0;
+}
+
+/*
+ * 把 g_frozen 写回内核状态页。
+ * 读路径只剩一次 20 字节拷贝：不缓存地址时每次都要取 status_lock 并
+ * 两次间接调用。回写本身不能省——策略重载会通过模块未拦截的路径推高
+ * policyload。
+ */
+static int se_status_page_write(void)
+{
+    void *va = g_status_va;
+    int rc;
+
+    if (!va) {
+        rc = se_status_page_resolve();
+        if (rc)
+            return rc;
+        va = g_status_va;
+        if (!va)
+            return -4;
+    }
 
     memcpy(va, g_frozen, 20u);
     return 0;
