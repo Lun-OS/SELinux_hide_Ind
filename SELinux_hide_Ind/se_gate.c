@@ -660,6 +660,22 @@ long se_policy_open_hook(void *inode, void *filp)
         return rc;
     }
 
+    /* APatch 等组件按 read-modify-write 串行应用 sepolicy.rule：/load
+     * 异步入队后写方立即返回；若下一次 /policy 读取撞上在途吸收而回落
+     * 出厂快照，生成的较小 blob 会被 stale 保护丢弃，规则丢失。等待
+     * 在途 /load 吸收完成后再取镜像（有界等待，避免卡死）。 */
+    if (se_load_busy) {
+        unsigned int n = 0;
+
+        while (se_load_busy && n++ < 3000u &&
+               p_msleep_interruptible)
+            ((void (*)(se_ulong))p_msleep_interruptible)(2);
+        if (se_load_busy) {
+            pr_info("sehide: rp wait load timeout, keep stock\n");
+            return rc;
+        }
+    }
+
     /* 镜像直供（副本含 KPM 盖章组合规则——序列化 >4.69MB 爆缓冲且不应
      * 给生态；镜像 = 盖章前序列化存档 = 出厂+全部生态规则，正是 apd
      * 链式累积需要的完整内容）。 */

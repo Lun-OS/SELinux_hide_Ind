@@ -267,7 +267,8 @@ int se_perm_mask_name(void *pdb, const char *cls, const char *perm, se_u32 *out)
 /* ---------------- 副本 ---------------- */
 
 /* 把 pdb 的某条 allow 规则写进去（pdb 可以是 live，也可以是副本） */
-int se_add_allow_at(void *pdb, se_u32 src, se_u32 tgt, se_u32 cls, se_u32 bits)
+static int se_add_allow_impl(void *pdb, se_u32 src, se_u32 tgt, se_u32 cls,
+                             se_u32 bits)
 {
     void *avtab = (se_u8 *)pdb + L.avtab_off;
     se_u8 key[8];
@@ -330,11 +331,21 @@ int se_add_allow_at(void *pdb, se_u32 src, se_u32 tgt, se_u32 cls, se_u32 bits)
     return ((void *(*)(void *, void *, void *))p_avtab_add)(avtab, key, dat) ? 0 : -1;
 }
 
+int se_add_allow_at(void *pdb, se_u32 src, se_u32 tgt, se_u32 cls, se_u32 bits)
+{
+    int rc = se_add_allow_impl(pdb, src, tgt, cls, bits);
+
+    if (!rc)
+        se_dyn_note_change(pdb, src, tgt, cls, bits, 0);
+    return rc;
+}
+
 /*
  * se_add_allow_at 的对偶 —— deny 语义。已存在节点则把权限位清掉；
  * 不存在节点即无事可做（内核 deny 语义等价）。
  */
-int se_clear_allow_at(void *pdb, se_u32 src, se_u32 tgt, se_u32 cls, se_u32 bits)
+static int se_clear_allow_impl(void *pdb, se_u32 src, se_u32 tgt, se_u32 cls,
+                               se_u32 bits)
 {
     void *avtab = (se_u8 *)pdb + L.avtab_off;
     se_u8 key[8];
@@ -375,6 +386,16 @@ int se_clear_allow_at(void *pdb, se_u32 src, se_u32 tgt, se_u32 cls, se_u32 bits
         }
     }
     return 0;
+}
+
+int se_clear_allow_at(void *pdb, se_u32 src, se_u32 tgt, se_u32 cls,
+                      se_u32 bits)
+{
+    int rc = se_clear_allow_impl(pdb, src, tgt, cls, bits);
+
+    if (!rc)
+        se_dyn_note_change(pdb, src, tgt, cls, bits, 1);
+    return rc;
 }
 
 
@@ -859,6 +880,8 @@ int se_build_copy(void)
      */
     /* 镜像捕获（盖章前——出厂纯净态） */
     se_mirror_capture(buf);
+    /* 动态表基线：live 已判过的 ALLOW 集，同时清空旧副本规则。 */
+    se_dyn_capture_base(buf);
 
     if (L.su_type && p_avtab_add) {
         se_u32 comp_type = g_comp_type ? g_comp_type : L.su_type;
@@ -960,6 +983,9 @@ int se_absorb_blob(const se_u8 *blob, se_u32 blen)
 
     /* 镜像捕获（盖章前——出厂+本 blob 规则的累积态） */
     se_mirror_capture(buf);
+    /* 合并本 blob 相对 live 基线新增/变化的 ALLOW 规则，不丢弃旧条目。 */
+    if (se_dyn_merge_blob(buf))
+        pr_info("sehide: /load dyn merge failed\n");
 
     comp_type = g_comp_type ? g_comp_type : L.su_type;
     if (se_stamp_rules(buf)) {

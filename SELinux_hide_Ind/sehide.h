@@ -87,6 +87,7 @@ typedef long long se_s64;
  * 3 参签名 4.19~6.18 恒定；其实现 selinux_secctx_to_secid 的 body 在 6.4
  * 因去 state 分段，但包装层形状不变）。单一产物覆盖全部版本。
  * ------------------------------------------------------------------ */
+#define SE_KVER_51    VERSION(5, 1, 0)
 #define SE_KVER_510   VERSION(5, 10, 0)
 #define SE_KVER_58    VERSION(5, 8, 0)
 #define SE_KVER_64    VERSION(6, 4, 0)
@@ -490,6 +491,18 @@ extern int g_eco_loaded;   /* 生态重载已发生 */
 
 /* ---------------- se_rules.c ---------------- */
 long se_handle_sepolicy(const se_u8 *payload, se_u32 len);
+
+/* ---------------- se_dyn.c（副本新增 ALLOW 规则记录表） ---------------- */
+void se_dyn_reset(void);
+int se_dyn_capture_base(void *pdb);
+int se_dyn_merge_blob(void *pdb);
+int se_dyn_active(void);
+void se_dyn_begin_record(void);
+void se_dyn_end_record(void);
+void se_dyn_note_change(void *pdb, se_u32 src, se_u32 tgt, se_u32 cls,
+                        se_u32 bits, int deny);
+int se_dyn_class_wanted(se_u32 pol_cls);
+int se_dyn_match(se_u32 src, se_u32 tgt, se_u32 pol_cls, se_u32 polreq);
 
 /* ---------------- sehide_main.c ---------------- */
 int se_install_engine(void);   /* 由 se_bprm_wrap 首触（进程上下文）调用 */

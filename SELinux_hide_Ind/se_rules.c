@@ -277,6 +277,7 @@ long se_handle_sepolicy(const se_u8 *payload, se_u32 len)
     cursor.cur = payload;
     cursor.end = payload + len;
 
+    se_dyn_begin_record();
     while (cursor.cur < cursor.end) {
         int expected_argc, a;
         int rc = sepol_read_cmd_header(&cursor, &header);
@@ -313,6 +314,8 @@ long se_handle_sepolicy(const se_u8 *payload, se_u32 len)
             ok_count++;
         cmd_index++;
     }
+
+    se_dyn_end_record();
 
     /* Nothing to flush: the copy is only ever read by the renderer. */
     g_recal_busy = 0;

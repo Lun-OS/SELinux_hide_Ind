@@ -685,13 +685,85 @@ static se_u32 se_ksu_rule_mask(se_u32 ssid, se_u32 tclass)
 }
 
 
+static int se_sid_ctx_of(se_u32 sid, void **ctxp, se_u32 *type)
+{
+    if (p_sidtab_entry) {
+        se_u64 entry;
+        se_u32 type_off = (kver >= SE_KVER_58) ? 16u : 12u;
+        se_u32 t = 0, len = 0;
+
+        entry = ((se_u64 (*)(void *, se_u32))p_sidtab_entry)(L.sidtab, sid);
+        if (!entry || !se_kptr_ok(entry))
+            return -1;
+        if (se_kread(&t, (void *)(se_ulong)(entry + type_off), 4u) ||
+            se_kread(&len, (void *)(se_ulong)(entry + type_off + 4u), 4u))
+            return -1;
+        if (!t || len)
+            return -1;
+        *ctxp = (void *)(se_ulong)(entry + type_off - 8u);
+        *type = t;
+        return 0;
+    }
+    if (p_sidtab_search) {
+        se_u64 ctx;
+        se_u32 t = 0, len = 0;
+
+        ctx = ((se_u64 (*)(void *, se_u32))p_sidtab_search)(L.sidtab, sid);
+        if (!ctx || !se_kptr_ok(ctx))
+            return -1;
+        if (se_kread(&t, (void *)(se_ulong)(ctx + 8u), 4u) ||
+            se_kread(&len, (void *)(se_ulong)(ctx + 12u), 4u))
+            return -1;
+        if (!t || len)
+            return -1;
+        *ctxp = (void *)(se_ulong)ctx;
+        *type = t;
+        return 0;
+    }
+    return -1;
+}
+
+static int se_dyn_allow_hit(se_u32 ssid, se_u32 tsid, se_u32 tclass,
+                            se_u32 requested)
+{
+    void *sctx = 0, *tctx = 0;
+    se_u32 type_s = 0, type_t = 0, polreq = 0, i, allowed, pol_cls;
+    se_u8 avd[64];
+
+    if (!g_tab_ready || !L.ok || !L.copy || !tclass ||
+        tclass >= SE_CLS_MAX || !g_cls_pol[tclass])
+        return 0;
+    pol_cls = (se_u32)g_cls_pol[tclass];
+    if (!se_dyn_class_wanted(pol_cls))
+        return 0;
+    if (se_sid_ctx_of(ssid, &sctx, &type_s) ||
+        se_sid_ctx_of(tsid, &tctx, &type_t))
+        return 0;
+    for (i = 0; i < SE_PERM_MAX; i++) {
+        if (!(requested & (1u << i)))
+            continue;
+        if (i >= g_nperm_tab[tclass] || !g_perm_bit[tclass][i])
+            return 0;
+        polreq |= g_perm_bit[tclass][i];
+    }
+    if (!polreq || !p_compute_av)
+        return 0;
+    if (!se_dyn_match(type_s, type_t, pol_cls, polreq))
+        return 0;
+    memset(avd, 0, sizeof(avd));
+    ((void (*)(void *, void *, void *, se_u32, void *, void *))p_compute_av)
+        (L.copy, sctx, tctx, pol_cls, avd, 0);
+    allowed = se_rd32(avd);
+    return (allowed & polreq) == polreq;
+}
+
 static __attribute__((__noinline__)) int se_aden_slow(void *a0, void *a1, void *a2, void *a3,
                                                       void *a4, void *a5, void *a6, void *a7, void *a8);
 
 /* 形状无关预筛：ssid/tsid 的候选槽位并集是 {a0,a1,a2}（9S 从槽 1 起，
  * 8/9B 从槽 0 起），tclass 撞上 sid 只会多走一次慢路径，不会误放行。
  * 非 su/comp 相关的拒绝在这里一次寄存器比较就透传：不建帧、不落栈、
- * 不判形状。 */
+ * 不判形状；仅当动态规则表非空时才进入慢路径查表。 */
 static int se_aden_replace(void *a0, void *a1, void *a2, void *a3,
                            void *a4, void *a5, void *a6, void *a7, void *a8)
 {
@@ -700,7 +772,8 @@ static int se_aden_replace(void *a0, void *a1, void *a2, void *a3,
     if (!(su && ((se_u32)(se_u64)a0 == su || (se_u32)(se_u64)a1 == su ||
                  (se_u32)(se_u64)a2 == su)) &&
         !(comp && ((se_u32)(se_u64)a0 == comp || (se_u32)(se_u64)a1 == comp ||
-                   (se_u32)(se_u64)a2 == comp)))
+                   (se_u32)(se_u64)a2 == comp)) &&
+        !se_dyn_active())
         return ((se_aden_orig_t)(se_u64)se_aden_tramp)
                (a0, a1, a2, a3, a4, a5, a6, a7, a8);
 
@@ -737,15 +810,17 @@ static __attribute__((__noinline__)) int se_aden_slow(void *a0, void *a1, void *
     tclass    = (se_u32)(se_u64)v[off + 2u] & 0xffffu;
     requested = (se_u32)(se_u64)v[off + 3u];
 
-    /* 非特权（非 su/comp sid 相关）请求仅此一次分诊判决即透传内核
-     * 原版——不查副本、不参与探测计数，放行与否完全由内核判决
-     * （时序面 = 一次整数比较）。生态规则收口查询保留在 su/comp 路径。 */
+    /* 非特权（非 su/comp sid 相关）请求先查动态新增规则表，命中后
+     * 在副本上确认约束才放行；未命中直接透传内核原版。 */
     /* 快速正例：源侧即 su 域 → 直接翻转，不进入命中判定与后续分支。 */
     if (g_su_sid && ssid == g_su_sid)
         goto flip;
 
-    if (!se_su_or_comp_hit(ssid, tsid))
+    if (!se_su_or_comp_hit(ssid, tsid)) {
+        if (se_dyn_allow_hit(ssid, tsid, tclass, requested))
+            goto flip;
         goto orig;
+    }
 
     /* 组件域升级探测与指纹自愈已整体移出透传链，由 recal worker
      * 周期静默巡检（se_recal.c）——deny 路径只保留分诊与翻转。 */
