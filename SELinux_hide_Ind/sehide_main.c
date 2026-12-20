@@ -4,7 +4,7 @@
 
 KPM_NAME("SELinux_hide_Ind");
 KPM_VERSION("1.1.3");
-KPM_LICENSE("AGPL v3");
+KPM_LICENSE("GPL v2");
 KPM_AUTHOR("Lun.");
 KPM_DESCRIPTION("github@Lun-OS ; Built-in the boot to achieve cleaner SELinux_hide");
 

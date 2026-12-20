@@ -124,4 +124,4 @@ Magisk 模块声明新 SELinux type 时，通常由策略工具读取当前策�
 
 ## 许可证
 
-AGPL-3.0
+GPLv2

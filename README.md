@@ -66,4 +66,4 @@ Requests that miss only lose the audit log; the denial itself is unchanged.
 
 ## License
 
-AGPL-3.0
+GPLv2
