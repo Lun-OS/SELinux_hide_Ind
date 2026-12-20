@@ -129,7 +129,7 @@ int se_shadow_init(void)
     MM.ok = 0;
     g_mm_ok = 0;
 
-    if (!p_memstart || !p_kimage_voff || !p_swapper || !p_text)
+    if (!p_memstart || !p_kimage_voff || !p_text)
         return -1;
 
     __asm__ __volatile__("mrs %0, tcr_el1" : "=r"(tcr));
@@ -173,7 +173,11 @@ int se_shadow_init(void)
             __asm__ __volatile__("mrs %0, ttbr1_el1" : "=r"(ttbr1));
             MM.pgd_va = (ttbr1 & 0xFFFFFFFFFFFEull) + MM.linear_voff;
 
-            if ((ttbr1 & 0xFFFFFFFFFFFEull) !=
+            /* swapper_pg_dir 为链接脚本顶层符号，可能不在 kallsyms；
+             * 仅在其可查时做 ttbr1 与 swapper 物理地址的额外自检，
+             * 否则由下方 se_pa(_text) 自证 pgd 推导正确。 */
+            if (p_swapper &&
+                (ttbr1 & 0xFFFFFFFFFFFEull) !=
                 ((se_u64)p_swapper - kimgvoff)) {
                 pr_info("sehide: shadow selfcheck1 fail ttbr1=%016lx "
                         "swapper=%016lx kimgvoff=%016llx\n",

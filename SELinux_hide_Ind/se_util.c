@@ -89,8 +89,9 @@ void se_wr64(se_u8 *p, se_u64 v)
 
 /*
  * 只分配 KB 级缓冲（策略本体由 security_read_policy 自己 vmalloc）。
- * __kmalloc + kfree 在 4.19~6.18 的 kallsyms 里都稳定存在；
- * kvzalloc 在 6.1 上被 LTO 内联掉了，不能用（已用设备 kallsyms 快照核对）。
+ * __kmalloc 在 6.12+ 改名 __kmalloc_noprof（se_symbol 已回退绑定），
+ * kfree 各版稳定；kvzalloc 在 6.1 上被 LTO 内联掉了，不能用
+ * （已用设备 kallsyms 快照核对）。
  */
 void *se_alloc(se_ulong size)
 {

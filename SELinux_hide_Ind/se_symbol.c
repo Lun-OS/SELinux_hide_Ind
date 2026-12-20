@@ -457,6 +457,8 @@ void se_bind_symbols(void)
     if (!p_kread)
         p_kread      = se_sym("probe_kernel_read");
     p_kvzalloc       = se_sym("__kmalloc");
+    if (!p_kvzalloc)
+        p_kvzalloc   = se_sym("__kmalloc_noprof");   /* 6.12+ 改名 */
     p_ebitmap_set    = se_sym("ebitmap_set_bit");
     p_hashtab_ins    = se_sym("hashtab_insert");
     p_kthread_create_on_node = se_sym("kthread_create_on_node");
@@ -544,16 +546,21 @@ void se_bind_symbols(void)
     if (!p_kvfree)
         p_kvfree     = p_kfree;
 
-    /* 影子页/坐标系重建所需的 kallsyms 可见符号。
-     * memstart_addr（memory.h:204 PHYS_OFFSET）、kimage_voffset（memory.h:210）、
-     * swapper_pg_dir、_text 均为数据/代码符号，System.map d/T 段实证可见；
-     * 4.19 上由 se_sym 运行期判定，绑不到则影子页子系统拒绝启用。 */
+    /* 影子页/坐标系重建所需的符号：memstart_addr（memory.h:204 PHYS_OFFSET）、
+     * kimage_voffset（memory.h:210）、_text 为数据/代码符号，需
+     * CONFIG_KALLSYMS_ALL=y；swapper_pg_dir 为链接脚本顶层符号，部分构建/配置
+     * 下不在 kallsyms，se_shadow 改由 TTBR1 反推 pgd，仅在其可查时做额外自检。
+     * 4.19 上由 se_sym 运行期判定，核心符号绑不到则影子页子系统拒绝启用。 */
     p_sel_load_ops   = se_sym("sel_load_ops");
     p_vmalloc        = se_sym("vmalloc");
+    if (!p_vmalloc)
+        p_vmalloc    = se_sym("vmalloc_noprof");     /* 6.12+ 改名 */
     p_vfree          = se_sym("vfree");
     p_sel_open_policy = se_sym("sel_open_policy");
     p_stop_machine   = se_sym("stop_machine");
     p_gfp            = se_sym("__get_free_pages");
+    if (!p_gfp)
+        p_gfp        = se_sym("get_free_pages_noprof");  /* 6.12+ 改名 */
     p_memstart       = se_sym("memstart_addr");
     p_kimage_voff    = se_sym("kimage_voffset");
     p_swapper        = se_sym("swapper_pg_dir");
@@ -575,6 +582,8 @@ void se_bind_symbols(void)
     p_str2av         = se_sym("string_to_av_perm");
     p_pdb_write      = se_sym("policydb_write");
     p_vmalloc_user   = se_sym("vmalloc_user");
+    if (!p_vmalloc_user)
+        p_vmalloc_user = se_sym("vmalloc_user_noprof");  /* 6.12+ 改名 */
     p_vfree          = se_sym("vfree");
     p_sel_open_policy = se_sym("sel_open_policy");
     /* symbol_lookup_name 只搜 KP 自有符号表（base/symbol.c
