@@ -305,18 +305,12 @@ extern se_u32 g_shell_sid;
 extern se_u32 g_shell_type;
 extern se_u32 g_shell_user;
 extern se_u32 g_shell_role;
-extern se_u8  g_shell_ctx64[64];
 extern int    g_shell_on;
 int  se_shell_install(void);
 void se_shell_uninstall(void);
-void se_shell_copy_update(void *pdb);
 void se_shell_recalibrate(void);
-void se_shell_tables_rebuild(void);
 int  se_shell_denied(se_u32 ssid, se_u32 tsid, se_u32 tclass, se_u32 requested);
 int  se_shell_sid_is(se_u32 sid, se_u32 *user, se_u32 *role, se_u32 *type);
-int  se_shell_src_ctx(se_u32 sid, se_u32 *user, se_u32 *role, se_u32 *type);
-int  se_shell_live_ctx(se_u32 sid, void *out64);
-int  se_shell_cache_snapshot(se_u32 *out, se_u32 max);
 /* 新增绑定（改①②）：写劫持与内核文件读取 */
 extern unsigned long p_sel_write_load;
 extern unsigned long p_copy_from_user;

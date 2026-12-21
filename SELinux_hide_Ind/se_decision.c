@@ -111,10 +111,7 @@ static se_u32 g_perm_bit[SE_CLS_MAX][SE_PERM_MAX];  /* tclass → 位 i 的 poli
 static se_u32 g_nperm_tab[SE_CLS_MAX];              /* 每类钩子层权限数 */
 static int g_tab_ready;
 
-static se_u32 g_shell_cls_mask[(SE_CLS_MAX + 31u) / 32u];
-static se_u16 g_shell_fs_cls;
-static se_u32 g_shell_fs_assoc_pol;
-static int g_shell_tables_ok;
+
 static unsigned long g_scm_addr;                     /* 自证通过的 secclass_map 地址 */
 
 int se_perm_tab_ready(void)
@@ -282,7 +279,6 @@ int se_perm_tab_build(void)
     /* g_scm_addr 此刻才就绪（本函数内 se_scm_resolve）——install 期的
      * se_ksu_recal 首调只会 deferred，此处补建 KSU 规则表（幂等）。 */
     se_ksu_recal();
-    se_shell_tables_rebuild();
     return 0;
 }
 
@@ -729,130 +725,18 @@ static int se_sid_ctx_of(se_u32 sid, void **ctxp, se_u32 *type)
     return -1;
 }
 
-static int se_pol_req_mask(se_u32 tclass, se_u32 requested, se_u32 *out)
-{
-    se_u32 m = 0, i;
-
-    if (tclass >= SE_CLS_MAX)
-        return -1;
-    for (i = 0; i < SE_PERM_MAX; i++) {
-        if (!(requested & (1u << i)))
-            continue;
-        if (i >= g_nperm_tab[tclass] || !g_perm_bit[tclass][i])
-            return -1;
-        m |= g_perm_bit[tclass][i];
-    }
-    *out = m;
-    return 0;
-}
-
-static int se_shell_class_wanted(se_u32 tclass)
-{
-    if (tclass >= SE_CLS_MAX)
-        return 0;
-    return (g_shell_cls_mask[tclass >> 5u] >> (tclass & 31u)) & 1u;
-}
-
-void se_shell_tables_rebuild(void)
-{
-    static const char *const file_classes[] = {
-        "file", "dir", "fifo_file", "chr_file",
-        "blk_file", "sock_file", "lnk_file",
-    };
-    se_u32 i, tc, fs_pol = 0, assoc = 0, file_hit = 0;
-
-    memset(g_shell_cls_mask, 0, sizeof(g_shell_cls_mask));
-    g_shell_fs_cls = 0;
-    g_shell_fs_assoc_pol = 0;
-    g_shell_tables_ok = 0;
-    if (!g_tab_ready || !L.ok || !L.copy || !p_str2cls || !p_str2av)
-        return;
-
-    for (i = 0; i < sizeof(file_classes) / sizeof(file_classes[0]); i++) {
-        se_u32 pol = ((se_u16 (*)(void *, const char *))p_str2cls)
-                         (L.copy, file_classes[i]);
-
-        if (!pol)
-            continue;
-        for (tc = 1; tc < SE_CLS_MAX; tc++) {
-            if (g_cls_pol[tc] != (se_u16)pol)
-                continue;
-            g_shell_cls_mask[tc >> 5u] |= 1u << (tc & 31u);
-            if (i == 0u)
-                file_hit = 1;
-            break;
-        }
-    }
-    fs_pol = ((se_u16 (*)(void *, const char *))p_str2cls)
-                 (L.copy, "filesystem");
-    if (fs_pol) {
-        for (tc = 1; tc < SE_CLS_MAX; tc++) {
-            if (g_cls_pol[tc] == (se_u16)fs_pol) {
-                g_shell_fs_cls = (se_u16)tc;
-                g_shell_cls_mask[tc >> 5u] |= 1u << (tc & 31u);
-                break;
-            }
-        }
-        assoc = ((se_u32 (*)(void *, se_u16, const char *))p_str2av)
-                    (L.copy, (se_u16)fs_pol, "associate");
-    }
-    g_shell_fs_assoc_pol = assoc;
-    g_shell_tables_ok = file_hit && g_shell_fs_cls && assoc;
-}
-
 int se_shell_denied(se_u32 ssid, se_u32 tsid, se_u32 tclass,
                     se_u32 requested)
 {
-    se_u32 s_user = 0, s_role = 0, s_type = 0;
-    se_u32 pol_req = 0, allowed_union = 0, pol_cls;
-    se_u32 i, n, n_ok = 0, vals[SE_SHELL_MAX_TYPES];
-    se_u8 sctx[80], tctx[80], avd[SE_AVD_BUF];
-
-    if (!g_shell_on || !g_tab_ready || !g_shell_tables_ok ||
-        !L.ok || !L.copy || !tclass || tclass >= SE_CLS_MAX ||
-        !g_cls_pol[tclass] || !p_compute_av)
+    (void)tclass;
+    (void)requested;
+    if (!g_shell_on || !g_shell_type)
         return 0;
-    if (!se_shell_class_wanted(tclass))
-        return 0;
-
-    if (se_shell_sid_is(ssid, &s_user, &s_role, &s_type)) {
-        if (!g_shell_fs_cls || tclass != g_shell_fs_cls)
-            return 0;
-        if (se_pol_req_mask(tclass, requested, &pol_req))
-            return 0;
-        return pol_req && !(pol_req & ~g_shell_fs_assoc_pol);
-    }
-
-    if (!se_shell_sid_is(tsid, 0, 0, 0))
-        return 0;
-    if (!se_shell_live_ctx(ssid, sctx))
-        return 0;
-    if (se_pol_req_mask(tclass, requested, &pol_req) || !pol_req)
-        return 0;
-    n = se_shell_cache_snapshot(vals, SE_SHELL_MAX_TYPES);
-    if (!n)
-        return 0;
-    (void)s_user; (void)s_role; (void)s_type;
-
-    pol_cls = (se_u32)g_cls_pol[tclass];
-    for (i = 0; i < n; i++) {
-        se_u32 tv = vals[i];
-
-        if (!tv)
-            continue;
-        memset(tctx, 0, sizeof(tctx));
-        memcpy(tctx, g_shell_ctx64, 64u);
-        se_wr32(tctx + 8u, tv);
-        se_wr32(tctx + 12u, 0);
-        memset(avd, 0, sizeof(avd));
-        ((void (*)(void *, void *, void *, se_u32, void *, void *))p_compute_av)
-            (L.copy, sctx, tctx, pol_cls, avd, 0);
-        allowed_union |= se_rd32(avd);
-        n_ok++;
-    }
-    if (!n_ok)
-        return 0;
-    return (pol_req & ~allowed_union) == 0;
+    if (se_shell_sid_is(tsid, 0, 0, 0))
+        return 1;
+    if (se_shell_sid_is(ssid, 0, 0, 0))
+        return 1;
+    return 0;
 }
 
 static int se_dyn_allow_hit(se_u32 ssid, se_u32 tsid, se_u32 tclass,
