@@ -129,6 +129,8 @@ int se_install_engine(void)
 
         se_build_copy();      /* 副本按 se_decision_ready() 决定 inbound stamp */
         se_selftest();
+        if (se_shell_install())
+            pr_info("sehide: shell compat off (install failed)\n");
 
         /* ---- 门 ---- */
         if (se_install_gate())
@@ -367,6 +369,9 @@ long sehide_exit(void *__user reserved)
 {
     (void)reserved;
     pr_info("sehide: exit\n");
+
+    /* 先撤壳改写钩子，避免退出过程继续把新文件标成壳类型 */
+    se_shell_uninstall();
 
     /* 先停旗排水 worker（其回调引用模块内存，必须最先退出） */
     se_recal_worker_stop();

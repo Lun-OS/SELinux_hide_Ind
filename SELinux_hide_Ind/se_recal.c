@@ -140,6 +140,7 @@ int se_recalibrate_light(void)
             se_ctx_to_sid(g_comp_ctx, &csid);
         g_comp_sid = csid ? csid : sid;
     }
+    se_shell_recalibrate();
 
     if (se_decision_ready()) {
         se_decision_recalibrate();  /* 白名单随重载刷新 */
@@ -209,6 +210,7 @@ int se_recalibrate_full(void)
             se_ctx_to_sid(g_comp_ctx, &csid);
         g_comp_sid = csid ? csid : sid;
     }
+    se_shell_recalibrate();
 
     /* 同 light —— live 恒出厂。 */
     if (se_decision_ready()) {

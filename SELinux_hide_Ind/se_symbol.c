@@ -279,7 +279,7 @@ unsigned long p_kfree;
 unsigned long p_avc_reset;
 unsigned long p_avc_struct;
 
-struct sym_slot syms[34] = {
+struct sym_slot syms[NSYM] = {
     { "selinux_state", 0, "" },
     { "security_read_policy", 0, "" },
     { "policydb_read", 0, "" },
@@ -314,6 +314,7 @@ struct sym_slot syms[34] = {
     { "avc_ss_reset", 0, "" },
     { "selinux_avc", 0, "" },
     { "kfree", 0, "" },
+    { "vfs_setxattr", 0, "" },
 };
 
 unsigned long p_kp_hook;
@@ -330,6 +331,7 @@ unsigned long p_kp_unhook;
  */
 unsigned long p_kuid;
 unsigned long p_set_sec_override;   /* 组件域切轨用（设备 kallsyms T 实证） */
+unsigned long p_vfs_setxattr;       /* 壳打标改写入口 */
 /* 新增（改①②）：定义补齐（sehide.h 仅 extern） */
 unsigned long p_sel_write_load;
 unsigned long p_copy_from_user;
@@ -524,6 +526,7 @@ void se_bind_symbols(void)
     p_avc_struct     = se_sym("selinux_avc");
     p_get_perms      = se_sym("security_get_permissions");
     p_kfree          = se_sym("kfree");
+    p_vfs_setxattr   = se_sym("vfs_setxattr");
     p_copy_from_user = se_sym("copy_from_user");
     if (!p_copy_from_user)
         p_copy_from_user = se_sym("_copy_from_user");

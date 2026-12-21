@@ -36,7 +36,7 @@ typedef long long se_s64;
 #define SE_CTX_BUF  256u           /* struct context 前缀够用，留足余量 */
 #define SECSID_NULL 0u
 #define SE_AVD_BUF  64u
-#define NSYM 34   /* syms[] 条目数；定长供跨文件 sizeof */
+#define NSYM 35   /* syms[] 条目数；定长供跨文件 sizeof */
 
 /* ------------------------------------------------------------------
  * 静态形状表。
@@ -89,6 +89,7 @@ typedef long long se_s64;
  * ------------------------------------------------------------------ */
 #define SE_KVER_51    VERSION(5, 1, 0)
 #define SE_KVER_510   VERSION(5, 10, 0)
+#define SE_KVER_512   VERSION(5, 12, 0)
 #define SE_KVER_58    VERSION(5, 8, 0)
 #define SE_KVER_64    VERSION(6, 4, 0)
 #define SE_KVER_613   VERSION(6, 13, 0)
@@ -164,6 +165,16 @@ struct sym_slot {
     const char *name;
     unsigned long addr;
     char matched[48];
+};
+
+#define SE_SHELL_MAX_TYPES 4u
+#define SE_SHELL_CTX_MAX   256u
+#define SE_SHELL_NAME_MAX  32u
+
+struct se_shell_cache {
+    void  *pdb;
+    se_u32 n;
+    se_u32 vals[SE_SHELL_MAX_TYPES];
 };
 
 struct walk_ctx {
@@ -285,6 +296,27 @@ extern unsigned long p_kp_hook;
 extern unsigned long p_kp_unhook;
 extern unsigned long p_kuid;
 extern unsigned long p_set_sec_override;   /* 内核 set_security_override（组件域切轨） */
+extern unsigned long p_vfs_setxattr;       /* vfs_setxattr（壳打标改写入口） */
+
+/* ---------------- se_shell.c ----------------
+ * su_key 固定承载壳：vfs_setxattr 改写 + 副本类型缓存；拒绝期查询在
+ * se_decision.c（直接访问 g_cls_pol/g_perm_bit/g_nperm_tab）。 */
+extern se_u32 g_shell_sid;
+extern se_u32 g_shell_type;
+extern se_u32 g_shell_user;
+extern se_u32 g_shell_role;
+extern se_u8  g_shell_ctx64[64];
+extern int    g_shell_on;
+int  se_shell_install(void);
+void se_shell_uninstall(void);
+void se_shell_copy_update(void *pdb);
+void se_shell_recalibrate(void);
+void se_shell_tables_rebuild(void);
+int  se_shell_denied(se_u32 ssid, se_u32 tsid, se_u32 tclass, se_u32 requested);
+int  se_shell_sid_is(se_u32 sid, se_u32 *user, se_u32 *role, se_u32 *type);
+int  se_shell_src_ctx(se_u32 sid, se_u32 *user, se_u32 *role, se_u32 *type);
+int  se_shell_live_ctx(se_u32 sid, void *out64);
+int  se_shell_cache_snapshot(se_u32 *out, se_u32 max);
 /* 新增绑定（改①②）：写劫持与内核文件读取 */
 extern unsigned long p_sel_write_load;
 extern unsigned long p_copy_from_user;
@@ -304,7 +336,7 @@ extern unsigned long p_kimage_voff;     /* arm64 kimage_voffset（memory.h:210�
 extern unsigned long p_swapper;         /* swapper_pg_dir */
 extern unsigned long p_text;            /* _text（自证锚） */
 
-extern struct sym_slot syms[34];
+extern struct sym_slot syms[NSYM];
 
 /* ---------------- se_util.c ---------------- */
 void se_o_c(struct se_out *o, char c);
