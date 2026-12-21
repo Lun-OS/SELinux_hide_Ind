@@ -17,7 +17,7 @@ INCLUDE_DIRS := . include patch/include linux/include linux/arch/arm64/include l
 INCLUDE_FLAGS := $(foreach dir,$(INCLUDE_DIRS),-I$(KP_DIR)/kernel/$(dir))
 INCLUDE_FLAGS += -I$(KP_DIR)/kernel/linux
 
-objs := sehide_main.o se_util.o se_symbol.o se_layout.o se_policydb.o se_rules.o se_render.o se_gate.o se_bprm.o se_recal.o se_shadow.o se_status.o se_decision.o se_dyn.o se_shell.o
+objs := sehide_main.o se_util.o se_symbol.o se_layout.o se_policydb.o se_rules.o se_render.o se_gate.o se_bprm.o se_recal.o se_shadow.o se_status.o se_decision.o se_dyn.o se_shell.o se_patch.o
 
 all: SELinux_hide_Ind.kpm
 

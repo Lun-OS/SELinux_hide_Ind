@@ -484,6 +484,20 @@ extern se_u32 g_comp_sid;       /* 组件域 sid（secctx_to_sid 标定，切域
 extern const char *g_comp_ctx;  /* "u:r:magisk:s0" | "u:r:su:s0" */
 extern const char *g_comp_tname;/* "magisk" | "su"（symtab 查名用） */
 
+/* ---------------- se_patch.c（KP hotpatch 入口钩优先） ---------------- */
+#define SE_HOT_PREFIX_MAX 5u
+#define SE_HOT_TRAMP_N    12u
+struct se_hot_hook {
+    se_ulong target;
+    se_u32 saved[SE_HOT_PREFIX_MAX];
+    se_u32 n;
+    int active;
+};
+int se_hotpatch_hook(struct se_hot_hook *h, void *target, void *replace,
+                     void **backup, se_u32 *tramp, se_u32 tramp_words,
+                     const char *tag);
+void se_hotpatch_unhook(struct se_hot_hook *h, const char *tag);
+
 /* ---------------- se_shadow.c（mkpms 式页分裂影子页） ---------------- */
 int se_shadow_init(void);
 int se_shadow_ready(void);

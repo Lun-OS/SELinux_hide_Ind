@@ -23,6 +23,11 @@ const char *g_comp_tname = "su";
 int g_hook_done;
 int g_install_fails;   /* 延迟安装失败计数（进程上下文重试上限） */
 
+/* 0=none, 1=list, 2=hotpatch, 3=shadow */
+static int g_hook_kind;
+static se_u32 se_bprm_tramp[SE_HOT_TRAMP_N] __attribute__((section(".text")));
+static struct se_hot_hook se_bprm_hot;
+
 int se_cred_is_su(se_u64 cred)
 {
     if (p_cred_getsecid && g_su_sid) {
@@ -422,7 +427,15 @@ void se_uninstall_hook(void)
 {
     se_u32 h;
 
-    if (!g_hook_done || !p_hook_heads || !g_orig_bprm)
+    if (!g_hook_done)
+        return;
+    if (g_hook_kind == 2) {
+        se_hotpatch_unhook(&se_bprm_hot, "bprm hook");
+        g_hook_kind = 0;
+        g_hook_done = 0;
+        return;
+    }
+    if (g_hook_kind != 1 || !p_hook_heads || !g_orig_bprm)
         return;
 
     for (h = 0; h < 512u; h++) {
@@ -446,6 +459,7 @@ void se_uninstall_hook(void)
                 if (se_kread(&chk, slot, 8) || chk != (se_u64)(se_ulong)g_orig_bprm)
                     pr_info("sehide: bprm restore failed h=%u off=%u\n", h, fo);
                 else {
+                    g_hook_kind = 0;
                     g_hook_done = 0;
                     pr_info("sehide: bprm hook restored h=%u off=%u\n", h, fo);
                 }
@@ -529,6 +543,7 @@ int se_install_hook_early(void)
                         pr_info("sehide: hook write not applied h=%u off=%u\n", h, fo);
                         continue;
                     }
+                    g_hook_kind = 1;
                     g_hook_done = 1;
                     pr_info("sehide: hook installed via list h=%u off=%u\n", h, fo);
                     return 0;
@@ -544,20 +559,39 @@ int se_install_hook_early(void)
         }
     }
 
-    /* 6.12+ / hook_heads 不可用：影子页（mkpms 同类，零内核指令写入） */
+    /* 6.12+ / hook_heads 不可用：优先 KP hotpatch 改函数入口 */
+    {
+        void *hbackup = 0;
+        int hrc = se_hotpatch_hook(&se_bprm_hot,
+                                   (void *)(se_ulong)p_bprm_sym,
+                                   (void *)se_bprm_wrap, &hbackup,
+                                   se_bprm_tramp, SE_HOT_TRAMP_N,
+                                   "bprm hook");
+
+        if (!hrc) {
+            g_orig_bprm = (int (*)(void *))hbackup;
+            g_hook_kind = 2;
+            g_hook_done = 1;
+            return 0;
+        }
+        pr_info("sehide: bprm hotpatch hook failed (%d), fallback shadow\n", hrc);
+    }
+
+    /* hotpatch 不可用/失败：影子页兜底 */
     if (se_shadow_ready()) {
         void *sbackup = 0;
 
         if (!se_shadow_hook((void *)(se_ulong)p_bprm_sym,
                             (void *)se_bprm_wrap, &sbackup)) {
             g_orig_bprm = (int (*)(void *))sbackup;   /* 影子页内续体 */
+            g_hook_kind = 3;
             g_hook_done = 1;
             pr_info("sehide: hook installed via shadow page\n");
             return 0;
         }
         pr_info("sehide: shadow hook fallback failed\n");
     } else {
-        pr_info("sehide: hook unavailable (no list, shadow not ready)\n");
+        pr_info("sehide: hook unavailable (no list, hotpatch failed, shadow not ready)\n");
     }
 
     return -2;

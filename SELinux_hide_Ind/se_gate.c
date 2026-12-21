@@ -16,6 +16,11 @@ void *g_orig_context_write;
 
 void *g_orig_load_write;
 
+/* 0=none, 1=fops, 2=hotpatch, 3=shadow */
+static int g_load_gate_kind;
+static se_u32 se_load_tramp[SE_HOT_TRAMP_N] __attribute__((section(".text")));
+static struct se_hot_hook se_load_hot;
+
 /*
  * /access 的写处理器：输入 "scontext tcontext tclass"，输出与 4.19
  * selinuxfs.c:864-869 完全一致的六字段格式（详见函数体内注释）。
@@ -509,6 +514,7 @@ int se_install_load_gate(void)
                 if (!se_kread(&chk, (se_u8 *)(se_ulong)p_sel_load_ops + fo, 8) &&
                     chk == (se_u64)(se_ulong)se_load_write) {
                     g_orig_load_write = bak;
+                    g_load_gate_kind = 1;
                     pr_info("sehide: /load gate installed via fops slot %u\n", fo);
                     return 0;
                 }
@@ -518,13 +524,31 @@ int se_install_load_gate(void)
         }
     }
 
-    /* fops 不可用或写不进 → 影子页 */
+    /* fops 不可用或写不进：优先 KP hotpatch 改函数入口 */
+    {
+        void *hbackup = 0;
+        int hrc = se_hotpatch_hook(&se_load_hot,
+                                   (void *)(se_ulong)p_sel_write_load,
+                                   (void *)se_load_write, &hbackup,
+                                   se_load_tramp, SE_HOT_TRAMP_N,
+                                   "/load gate");
+
+        if (!hrc) {
+            g_orig_load_write = hbackup;
+            g_load_gate_kind = 2;
+            return 0;
+        }
+        pr_info("sehide: /load hotpatch hook failed (%d), fallback shadow\n", hrc);
+    }
+
+    /* hotpatch 不可用/失败：影子页兜底 */
     if (se_shadow_ready()) {
         void *sbackup = 0;
 
         if (!se_shadow_hook((void *)(se_ulong)p_sel_write_load,
                             (void *)se_load_write, &sbackup)) {
             g_orig_load_write = sbackup;
+            g_load_gate_kind = 3;
             pr_info("sehide: /load gate installed via shadow page\n");
             return 0;
         }
@@ -867,9 +891,21 @@ static void se_restore_slot(unsigned long base, void *ours, void *orig, const ch
     }
 }
 
+static void se_uninstall_load_gate(void)
+{
+    if (g_load_gate_kind == 2) {
+        se_hotpatch_unhook(&se_load_hot, "/load gate");
+    } else if (g_load_gate_kind == 1) {
+        se_restore_slot(p_sel_load_ops, (void *)se_load_write,
+                        g_orig_load_write, "load gate");
+    }
+    g_load_gate_kind = 0;
+}
+
 void se_uninstall_gates(void)
 {
     se_uninstall_read_gate();
+    se_uninstall_load_gate();
     se_restore_slot(p_write_op, (void *)se_access_write,
                     g_orig_access_write, "access gate");
     se_restore_slot(p_write_op, (void *)se_context_write,
