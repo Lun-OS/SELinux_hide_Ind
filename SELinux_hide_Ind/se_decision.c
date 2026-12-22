@@ -687,42 +687,142 @@ static se_u32 se_ksu_rule_mask(se_u32 ssid, se_u32 tclass)
 }
 
 
-static int se_sid_ctx_of(se_u32 sid, void **ctxp, se_u32 *type)
+#define SE_SIDC_SZ   256u
+#define SE_SIDC_BITS 8u
+struct se_sidc_ent {
+    volatile se_u32 seq;
+    se_u32 sid;
+    se_u32 gen;
+    se_u32 user;
+    se_u32 role;
+    se_u32 type;
+    se_u32 len;
+    se_u64 ctxp;
+};
+
+static struct se_sidc_ent g_sidc[SE_SIDC_SZ];
+static volatile se_u32 g_sidc_gen = 1u;
+
+static se_u32 se_sidc_idx(se_u32 sid)
 {
+    return (sid * 2654435761u) >> (32u - SE_SIDC_BITS);
+}
+
+void se_sid_cache_flush(void)
+{
+    se_u32 g = g_sidc_gen + 1u;
+
+    if (!g)
+        g = 1u;
+    g_sidc_gen = g;
+    __asm__ __volatile__("dmb ishst" ::: "memory");
+}
+
+static int se_sidc_get(se_u32 sid, se_u32 *user, se_u32 *role, se_u32 *type,
+                       se_u32 *len, se_u64 *ctxp)
+{
+    struct se_sidc_ent *e = &g_sidc[se_sidc_idx(sid)];
+    se_u32 seq0, gen0;
+
+    gen0 = g_sidc_gen;
+    seq0 = e->seq;
+    if (seq0 & 1u)
+        return -1;
+    __asm__ __volatile__("dmb ishld" ::: "memory");
+    if (e->sid != sid || e->gen != gen0)
+        return -1;
+    *user = e->user;
+    *role = e->role;
+    *type = e->type;
+    *len = e->len;
+    *ctxp = e->ctxp;
+    __asm__ __volatile__("dmb ishld" ::: "memory");
+    if (e->seq != seq0 || g_sidc_gen != gen0)
+        return -1;
+    return 0;
+}
+
+static void se_sidc_put(se_u32 sid, se_u32 user, se_u32 role, se_u32 type,
+                        se_u32 len, se_u64 ctxp)
+{
+    struct se_sidc_ent *e = &g_sidc[se_sidc_idx(sid)];
+    se_u32 s = e->seq;
+
+    if (s & 1u)
+        return;
+    if (!se_cas32((volatile int *)&e->seq, (int)s, (int)(s + 1u)))
+        return;
+    e->sid = sid;
+    e->gen = g_sidc_gen;
+    e->user = user;
+    e->role = role;
+    e->type = type;
+    e->len = len;
+    e->ctxp = ctxp;
+    __asm__ __volatile__("dmb ishst" ::: "memory");
+    e->seq = s + 2u;
+}
+
+int se_sid_ctx_resolve(se_u32 sid, void **ctxp, se_u32 *user, se_u32 *role,
+                       se_u32 *type, se_u32 *len)
+{
+    se_u32 u = 0, r = 0, t = 0, l = 0;
+    se_u64 cp = 0;
+    se_u8 hdr[16];
+
+    if (!sid || !ctxp)
+        return -1;
+    if (!se_sidc_get(sid, &u, &r, &t, &l, &cp)) {
+        goto fill;
+    }
     if (p_sidtab_entry) {
         se_u64 entry;
         se_u32 type_off = (kver >= SE_KVER_58) ? 16u : 12u;
-        se_u32 t = 0, len = 0;
 
         entry = ((se_u64 (*)(void *, se_u32))p_sidtab_entry)(L.sidtab, sid);
         if (!entry || !se_kptr_ok(entry))
             return -1;
-        if (se_kread(&t, (void *)(se_ulong)(entry + type_off), 4u) ||
-            se_kread(&len, (void *)(se_ulong)(entry + type_off + 4u), 4u))
+        cp = entry + (se_u64)type_off - 8u;
+    } else if (p_sidtab_search) {
+        cp = ((se_u64 (*)(void *, se_u32))p_sidtab_search)(L.sidtab, sid);
+        if (!cp || !se_kptr_ok(cp))
             return -1;
-        if (!t || len)
-            return -1;
-        *ctxp = (void *)(se_ulong)(entry + type_off - 8u);
-        *type = t;
-        return 0;
+    } else {
+        return -1;
     }
-    if (p_sidtab_search) {
-        se_u64 ctx;
-        se_u32 t = 0, len = 0;
+    if (!se_kptr_ok(cp) ||
+        se_kread(hdr, (void *)(se_ulong)cp, sizeof(hdr)))
+        return -1;
+    u = se_rd32(hdr + 0u);
+    r = se_rd32(hdr + 4u);
+    t = se_rd32(hdr + 8u);
+    l = se_rd32(hdr + 12u);
+    se_sidc_put(sid, u, r, t, l, cp);
+fill:
+    *ctxp = (void *)(se_ulong)cp;
+    if (user)
+        *user = u;
+    if (role)
+        *role = r;
+    if (type)
+        *type = t;
+    if (len)
+        *len = l;
+    return 0;
+}
 
-        ctx = ((se_u64 (*)(void *, se_u32))p_sidtab_search)(L.sidtab, sid);
-        if (!ctx || !se_kptr_ok(ctx))
-            return -1;
-        if (se_kread(&t, (void *)(se_ulong)(ctx + 8u), 4u) ||
-            se_kread(&len, (void *)(se_ulong)(ctx + 12u), 4u))
-            return -1;
-        if (!t || len)
-            return -1;
-        *ctxp = (void *)(se_ulong)ctx;
-        *type = t;
-        return 0;
-    }
-    return -1;
+static int se_sid_ctx_of(se_u32 sid, void **ctxp, se_u32 *type)
+{
+    void *cp = 0;
+    se_u32 u = 0, r = 0, t = 0, l = 0;
+
+    if (se_sid_ctx_resolve(sid, &cp, &u, &r, &t, &l))
+        return -1;
+    if (!t || l)
+        return -1;
+    *ctxp = cp;
+    *type = t;
+    return 0;
 }
 
 int se_shell_denied(se_u32 ssid, se_u32 tsid, se_u32 tclass,
@@ -839,8 +939,8 @@ static __attribute__((__noinline__)) int se_aden_slow(void *a0, void *a1, void *
         goto orig;
     }
 
-    /* 组件域升级探测与指纹自愈已整体移出透传链，由 recal worker
-     * 周期静默巡检（se_recal.c）——deny 路径只保留分诊与翻转。 */
+    /* 组件域升级探测与指纹自愈已整体移出透传链，由显式旗置位触发
+     * recal worker（se_recal.c）——deny 路径只保留分诊与翻转。 */
 
     /* outbound：源=su/comp → 全类翻转 */
     if ((g_su_sid && ssid == g_su_sid) ||
@@ -909,6 +1009,7 @@ void se_decision_recalibrate(void)
 {
     /* 本层判定 = KSU 规则集（掩码 + 源域 sid）；预建翻译表由
      * build_copy 尾部重建，此处只做 KSU 刷新与日志锚点。 */
+    se_sid_cache_flush();
     se_ksu_recal();
     pr_info("sehide: ksu rule refreshed (tab=%d)\n", g_ksu_tab_ready);
 }

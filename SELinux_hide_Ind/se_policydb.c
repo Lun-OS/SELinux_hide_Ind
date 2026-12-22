@@ -463,6 +463,8 @@ void se_retire_copy(void *fresh)
     void *old = L.copy;
 
     L.copy = fresh;
+    se_sid_cache_flush();
+    se_shell_cache_flush();
     if (g_copy_prev && p_pdb_destroy)
         ((void (*)(void *))p_pdb_destroy)(g_copy_prev);
     se_free(g_copy_prev);

@@ -121,53 +121,66 @@ static int se_vfs_setxattr_hook(void *a0, void *a1, void *a2, void *a3,
     }
 }
 
-static int se_shell_ctx_addr(se_u32 sid, se_u64 *ctxp)
-{
-    if (!sid || !L.sidtab)
-        return -1;
-    if (p_sidtab_entry) {
-        se_u64 entry;
-        se_u32 type_off = (kver >= SE_KVER_58) ? 16u : 12u;
+#define SE_SHELL_CACHE_SZ   256u
+#define SE_SHELL_CACHE_BITS 8u
+struct se_shell_cache_ent {
+    volatile se_u32 seq;
+    se_u32 sid;
+    se_u32 gen;
+    se_u32 is_shell;
+};
 
-        entry = ((se_u64 (*)(void *, se_u32))p_sidtab_entry)(L.sidtab, sid);
-        if (!entry || !se_kptr_ok(entry))
-            return -1;
-        *ctxp = entry + (se_u64)type_off - 8u;
-    } else if (p_sidtab_search) {
-        *ctxp = ((se_u64 (*)(void *, se_u32))p_sidtab_search)(L.sidtab, sid);
-        if (!*ctxp || !se_kptr_ok(*ctxp))
-            return -1;
-    } else {
-        return -1;
-    }
-    return se_kptr_ok(*ctxp) ? 0 : -1;
+static struct se_shell_cache_ent g_shell_cache[SE_SHELL_CACHE_SZ];
+static volatile se_u32 g_shell_cache_gen = 1u;
+
+static se_u32 se_shell_cache_idx(se_u32 sid)
+{
+    return (sid * 2654435761u) >> (32u - SE_SHELL_CACHE_BITS);
 }
 
-static int se_shell_ctx_read(se_u32 sid, se_u32 *user, se_u32 *role,
-                             se_u32 *type, se_u32 *len, se_u64 *strp)
+void se_shell_cache_flush(void)
 {
-    se_u64 ctx = 0;
-    se_u8 hdr[16];
+    se_u32 g = g_shell_cache_gen + 1u;
 
-    if (se_shell_ctx_addr(sid, &ctx) ||
-        se_kread(hdr, (void *)(se_ulong)ctx, sizeof(hdr)))
+    if (!g)
+        g = 1u;
+    g_shell_cache_gen = g;
+    __asm__ __volatile__("dmb ishst" ::: "memory");
+}
+
+static int se_shell_cache_get(se_u32 sid, se_u32 *is_shell)
+{
+    struct se_shell_cache_ent *e = &g_shell_cache[se_shell_cache_idx(sid)];
+    se_u32 seq0, gen0;
+
+    gen0 = g_shell_cache_gen;
+    seq0 = e->seq;
+    if (seq0 & 1u)
         return -1;
-    if (user)
-        *user = se_rd32(hdr + 0u);
-    if (role)
-        *role = se_rd32(hdr + 4u);
-    if (type)
-        *type = se_rd32(hdr + 8u);
-    if (len)
-        *len = se_rd32(hdr + 12u);
-    if (strp) {
-        se_u64 sp = 0;
-
-        if (se_kread(&sp, (void *)(se_ulong)(ctx + 64u), 8u))
-            return -1;
-        *strp = sp;
-    }
+    __asm__ __volatile__("dmb ishld" ::: "memory");
+    if (e->sid != sid || e->gen != gen0)
+        return -1;
+    *is_shell = e->is_shell;
+    __asm__ __volatile__("dmb ishld" ::: "memory");
+    if (e->seq != seq0 || g_shell_cache_gen != gen0)
+        return -1;
     return 0;
+}
+
+static void se_shell_cache_put(se_u32 sid, se_u32 is_shell)
+{
+    struct se_shell_cache_ent *e = &g_shell_cache[se_shell_cache_idx(sid)];
+    se_u32 s = e->seq;
+
+    if (s & 1u)
+        return;
+    if (!se_cas32((volatile int *)&e->seq, (int)s, (int)(s + 1u)))
+        return;
+    e->sid = sid;
+    e->gen = g_shell_cache_gen;
+    e->is_shell = is_shell;
+    __asm__ __volatile__("dmb ishst" ::: "memory");
+    e->seq = s + 2u;
 }
 
 static int se_shell_uninterpreted_is_injected(const char *s)
@@ -191,8 +204,8 @@ static int se_shell_uninterpreted_is_injected(const char *s)
 
 int se_shell_sid_is(se_u32 sid, se_u32 *user, se_u32 *role, se_u32 *type)
 {
-    se_u32 u = 0, r = 0, t = 0, len = 0;
-    se_u64 strp = 0;
+    void *ctxp = 0;
+    se_u32 u = 0, r = 0, t = 0, len = 0, cached = 0;
 
     if (!sid || !g_shell_type)
         return 0;
@@ -205,37 +218,52 @@ int se_shell_sid_is(se_u32 sid, se_u32 *user, se_u32 *role, se_u32 *type)
             *type = g_shell_type;
         return 1;
     }
-    if (se_shell_ctx_read(sid, &u, &r, &t, &len, &strp))
+    if (!se_shell_cache_get(sid, &cached)) {
+        if (!cached)
+            return 0;
+        if (!user && !role && !type)
+            return 1;
+        if (se_sid_ctx_resolve(sid, &ctxp, &u, &r, &t, &len))
+            return 0;
+        if (len)
+            u = r = t = 0;
+        if (user)
+            *user = u;
+        if (role)
+            *role = r;
+        if (type)
+            *type = t;
+        return 1;
+    }
+    if (se_sid_ctx_resolve(sid, &ctxp, &u, &r, &t, &len))
         return 0;
     if (len == 0) {
-        if (t && t == g_shell_type && r == g_shell_role) {
-            if (user)
-                *user = u;
-            if (role)
-                *role = r;
-            if (type)
-                *type = t;
-            return 1;
-        }
-        return 0;
-    }
-    if (!strp || !se_kptr_ok(strp))
-        return 0;
-    {
+        cached = t && t == g_shell_type && r == g_shell_role;
+    } else {
+        se_u64 strp = 0;
         char buf[SE_SHELL_NAME_MAX + 16u];
 
-        memset(buf, 0, sizeof(buf));
-        if (se_kread(buf, (void *)(se_ulong)strp, sizeof(buf) - 1u))
-            return 0;
-        if (!se_shell_uninterpreted_is_injected(buf))
-            return 0;
+        cached = 0;
+        if (!se_kread(&strp, (void *)((se_u8 *)ctxp + 64u), 8u) &&
+            strp && se_kptr_ok(strp)) {
+            memset(buf, 0, sizeof(buf));
+            if (!se_kread(buf, (void *)(se_ulong)strp,
+                          sizeof(buf) - 1u) &&
+                se_shell_uninterpreted_is_injected(buf))
+                cached = 1;
+        }
     }
+    se_shell_cache_put(sid, cached);
+    if (!cached)
+        return 0;
+    if (len)
+        u = r = t = 0;
     if (user)
-        *user = 0;
+        *user = u;
     if (role)
-        *role = 0;
+        *role = r;
     if (type)
-        *type = 0;
+        *type = t;
     return 1;
 }
 
@@ -243,6 +271,7 @@ static int se_shell_init_sid(void)
 {
     static const char shell_ctx[] = "u:object_r:su_key:s0";
     se_u32 sid = 0, u = 0, r = 0, t = 0, len = 0;
+    void *ctxp = 0;
 
     if (p_secctx_to_sid)
         ((int (*)(const char *, se_u32, se_u32 *))p_secctx_to_sid)
@@ -251,7 +280,7 @@ static int se_shell_init_sid(void)
         return -1;
     if (!sid)
         return -1;
-    if (se_shell_ctx_read(sid, &u, &r, &t, &len, 0) ||
+    if (se_sid_ctx_resolve(sid, &ctxp, &u, &r, &t, &len) ||
         len != 0 || !u || !r || !t)
         return -2;
     g_shell_sid = sid;
@@ -273,6 +302,7 @@ void se_shell_recalibrate(void)
         g_shell_role = 0;
         pr_info("sehide: shell recalibrate failed, shell off\n");
     }
+    se_shell_cache_flush();
 }
 
 int se_shell_install(void)
@@ -301,6 +331,7 @@ int se_shell_install(void)
     }
     g_orig_vfs_setxattr = bak;
     g_shell_on = 1;
+    se_shell_cache_flush();
     pr_info("sehide: shell compat on sid=%u type=%u user=%u role=%u\n",
             g_shell_sid, g_shell_type, g_shell_user, g_shell_role);
     return 0;
@@ -314,5 +345,6 @@ void se_shell_uninstall(void)
     if (p_kp_unhook && p_vfs_setxattr)
         ((void (*)(void *))p_kp_unhook)((void *)(se_ulong)p_vfs_setxattr);
     g_orig_vfs_setxattr = 0;
+    se_shell_cache_flush();
     pr_info("sehide: shell compat off\n");
 }

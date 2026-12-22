@@ -249,7 +249,6 @@ extern unsigned long p_wake_up_process;
 extern unsigned long p_kthread_should_stop;
 extern unsigned long p_kthread_stop;
 extern unsigned long p_msleep_interruptible;   /* blob 类型声明注入 live symtab */
-extern unsigned long p_ktime_get_seconds;      /* 巡检截止判据（uptime 秒） */
 extern unsigned long p_set_cpus_allowed_ptr;   /* kthread 绑核（调度隔离，4.19~6.6 core.c T 段实证） */
 extern unsigned long p_flex_prealloc; /* type_attr_map_array 扩容（policydb_write 序列化安全） */
 extern unsigned long p_flex_get;      /* 新槽定位（导出真函数，4.19 kallsyms T） */
@@ -295,6 +294,16 @@ extern unsigned long p_avc_struct;
 extern unsigned long p_kp_hook;
 extern unsigned long p_kp_unhook;
 extern unsigned long p_kuid;
+
+static inline se_u32 se_current_uid(void)
+{
+    return p_kuid ? ((se_u32 (*)(void))p_kuid)() : 0xffffffffu;
+}
+
+static inline int se_gate_privileged(void)
+{
+    return se_current_uid() < 10000u;
+}
 extern unsigned long p_set_sec_override;   /* 内核 set_security_override（组件域切轨） */
 extern unsigned long p_vfs_setxattr;       /* vfs_setxattr（壳打标改写入口） */
 
@@ -309,6 +318,7 @@ extern int    g_shell_on;
 int  se_shell_install(void);
 void se_shell_uninstall(void);
 void se_shell_recalibrate(void);
+void se_shell_cache_flush(void);
 int  se_shell_denied(se_u32 ssid, se_u32 tsid, se_u32 tclass, se_u32 requested);
 int  se_shell_sid_is(se_u32 sid, se_u32 *user, se_u32 *role, se_u32 *type);
 /* 新增绑定（改①②）：写劫持与内核文件读取 */
@@ -416,6 +426,9 @@ int se_copy_query_allow(se_u32 ssid, se_u32 tsid, se_u32 tclass,
                         se_u32 requested);   /* 副本收口查询（钩子层语义入参） */
 int se_decision_ready(void);     /* 挂载 + 活体自检都通过才为 1 */
 int se_decision_enabled(void);   /* status 面板用 */
+void se_sid_cache_flush(void);
+int se_sid_ctx_resolve(se_u32 sid, void **ctxp, se_u32 *user, se_u32 *role,
+                       se_u32 *type, se_u32 *len);
 se_u32 se_sym_nprim(const se_u8 *pdb, se_u32 idx);
 void se_retire_copy(void *fresh);
 se_u32 se_copy_attrs(void *pdb, se_u32 *out, se_u32 cap);
@@ -439,7 +452,6 @@ extern se_u32 g_avd[8];
 const char *se_ctx_str(se_u32 sid, char *buf, se_u32 len);
 
 /* ---------------- se_gate.c ---------------- */
-int se_gate_privileged(void);
 long se_access_write(void *file, char *ubuf, se_ulong size);
 int se_install_gate(void);
 long se_context_write(void *file, char *ubuf, se_ulong size);

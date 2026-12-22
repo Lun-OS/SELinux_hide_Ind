@@ -333,89 +333,77 @@ static void se_switch_to_su(void *bprm)
     }
 }
 
+static __attribute__((noinline)) int se_bprm_priv(void *bprm, se_u32 uid)
+{
+    int rc;
+
+    if (g_recal_pending) {
+        g_recal_pending = 0;
+        if (!g_recal_worker_ready)
+            se_recalibrate();
+    } else if (!se_live_ok()) {
+        if (g_recal_worker_ready)
+            g_recal_pending = 1;
+        else
+            se_recalibrate();
+    }
+    if (g_comp_pending) {
+        g_comp_pending = 0;
+        if (!g_recal_worker_ready)
+            se_comp_upgrade();
+    }
+
+    if (uid == 0u && !g_cred_off) {
+        g_cred_off = se_derive_cred_off(bprm);
+        if (!g_cred_off) {
+            if (g_diag_n < 4) {
+                g_diag_n++;
+                pr_info("sehide: cred off derive failed (uid0)\n");
+            }
+            return g_orig_bprm(bprm);   /* 标定失败：透传，下次重试 */
+        }
+        g_diag_n = 4;
+        pr_info("sehide: cred off=%u\n", g_cred_off);
+    }
+
+    rc = g_orig_bprm(bprm);
+    /* orig 后组件域切轨；仅 uid0 进入，非特权/普通进程不付额外调用。 */
+    if (uid == 0u && !g_degraded && L.ok)
+        se_switch_to_su(bprm);
+    return rc;
+}
+
+static __attribute__((noinline)) int se_bprm_install_slow(void *bprm)
+{
+    if (!se_cas32(&g_recal_busy, 0, 1))
+        return g_orig_bprm(bprm);
+    if (g_install_fails < 3) {
+        se_install_engine();
+        if (!L.ok) {
+            g_install_fails++;
+            pr_info("sehide: deferred install failed #%d\n", g_install_fails);
+        }
+    }
+    g_recal_busy = 0;
+    if (!L.ok)
+        return g_orig_bprm(bprm);
+    return se_bprm_wrap(bprm);
+}
+
 int se_bprm_wrap(void *bprm)
 {
+    se_u32 uid;
+
     if (!g_orig_bprm)
         return -1;
+    if (!L.ok)
+        return se_bprm_install_slow(bprm);
 
-    /*
-     * 钩子唯一职责 = 首触安装触发器 + 纯透传。
-     *
-     * root 全部走 KP 核心 supercall + 决策面兜底，不依赖 bprm 放行，
-     * 也绝不写 live 规则 —— su 判定逻辑已退役，exec 热路径上只剩
-     * 透传。
-     *
-     * 首触安装机制：event 上下文持 RCU 读锁不能睡眠，
-     * 引擎主体（policydb_read/se_alloc）延到策略就绪后的第一个 exec，
-     * 在真进程上下文里跑；连续失败 3 次封顶（四铁律 R4）。
-     */
-    if (!L.ok) {
-        if (!se_cas32(&g_recal_busy, 0, 1))
-            return g_orig_bprm(bprm);
-        if (g_install_fails < 3) {
-            se_install_engine();
-            if (!L.ok) {
-                g_install_fails++;
-                pr_info("sehide: deferred install failed #%d\n", g_install_fails);
-            }
-        }
-        g_recal_busy = 0;
-        if (!L.ok)
-            return g_orig_bprm(bprm);
-    }
-
-    /*
-     * live 重载（KP 6.5s / 模块 /load）后副本换代自愈：指纹三读三比，
-     * 变了才重标定，未变零开销。
-     *
-     * 资源隔离红线：本块仅特权（uid<10000）执行。非特权答案恒为
-     * 内核原函数（live 本身即出厂，副本陈旧不改变其视图），指纹
-     * 读/旗排水与非特权透传链零交集；周期兜底由 recal worker 承担
-     * （se_recal.c 巡检），此处仅保留特权路径的即时排水。
-     */
-    /* 排水只清旗，重活归 recal worker（毛刺修复）；决策面（RCU 读临界区）
-     * 置旗语义不变。 */
-    if (se_gate_privileged()) {
-        if (g_recal_pending) {
-            g_recal_pending = 0;
-            if (!g_recal_worker_ready)
-                se_recalibrate();
-        } else if (!se_live_ok()) {
-            if (g_recal_worker_ready)
-                g_recal_pending = 1;
-            else
-                se_recalibrate();
-        }
-        if (g_comp_pending) {
-            g_comp_pending = 0;
-            if (!g_recal_worker_ready)
-                se_comp_upgrade();
-        }
-    }
-
-    {
-        int rc;
-
-        if (!g_cred_off) {
-            g_cred_off = se_derive_cred_off(bprm);
-            if (!g_cred_off) {
-                if (g_diag_n < 4) {
-                    g_diag_n++;
-                    pr_info("sehide: cred off derive failed (uid0)\n");
-                }
-                return g_orig_bprm(bprm);   /* 标定失败：透传，下次重试 */
-            }
-            g_diag_n = 4;
-            pr_info("sehide: cred off=%u\n", g_cred_off);
-        }
-        rc = g_orig_bprm(bprm);
-
-        /* orig 后组件域切轨；引擎未就绪/降级
-         * 路径直接透传 */
-        if (!g_degraded && L.ok)
-            se_switch_to_su(bprm);
-        return rc;
-    }
+    /* 非特权 exec 只保留 uid 判断与原函数透传；特权细节在冷路径。 */
+    uid = se_current_uid();
+    if (uid >= 10000u)
+        return g_orig_bprm(bprm);
+    return se_bprm_priv(bprm, uid);
 }
 
 /*

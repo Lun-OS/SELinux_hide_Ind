@@ -2,15 +2,6 @@
 /* se_gate：问门（/access /context）+ 写门（/load） */
 #include "sehide.h"
 
-int se_gate_privileged(void)
-{
-    if (!p_kuid)
-        return 0;
-    /* 特权 = uid<10000（root/system/shell）。
-     * 特权读写执行全部劫持走副本，非特权（uid>=10000）透传出厂。 */
-    return ((se_u32 (*)(void))p_kuid)() < 10000u;
-}
-
 void *g_orig_access_write;
 void *g_orig_context_write;
 
@@ -25,7 +16,8 @@ static struct se_hot_hook se_load_hot;
  * /access 的写处理器：输入 "scontext tcontext tclass"，输出与 4.19
  * selinuxfs.c:864-869 完全一致的六字段格式（详见函数体内注释）。
  */
-long se_access_write(void *file, char *ubuf, se_ulong size)
+static __attribute__((noinline)) long
+se_access_write_priv(void *file, char *ubuf, se_ulong size)
 {
     char kbuf[512];
     char out[160];
@@ -36,11 +28,6 @@ long se_access_write(void *file, char *ubuf, se_ulong size)
     int n, len;
 
     (void)file;
-
-    /* 非特权透传零开销：答案由内核实时计算，与副本/指纹无关——
-     * 指纹巡检与旗排水仅特权路径执行（威胁面=非特权）。 */
-    if (!se_gate_privileged())
-        goto fallback;
 
     /* 特权：旗清点（清旗即可，重活归 worker）+ 指纹巡检 */
     if (g_recal_pending) {
@@ -176,6 +163,17 @@ fallback:
     return -1;
 }
 
+long se_access_write(void *file, char *ubuf, se_ulong size)
+{
+    if (!se_gate_privileged()) {
+        if (g_orig_access_write)
+            return ((long (*)(void *, char *, se_ulong))g_orig_access_write)
+                (file, ubuf, size);
+        return -1;
+    }
+    return se_access_write_priv(file, ubuf, size);
+}
+
 
 /* 扫 write_op[]，用函数地址反查下标，不写死 SEL_ACCESS */
 int se_install_gate(void)
@@ -215,7 +213,8 @@ int se_install_gate(void)
 
 
 /* /context 的写处理器：输入上下文串，返回内核规范化后的串 */
-long se_context_write(void *file, char *ubuf, se_ulong size)
+static __attribute__((noinline)) long
+se_context_write_priv(void *file, char *ubuf, se_ulong size)
 {
     char kbuf[512];
     char out[256];
@@ -223,10 +222,6 @@ long se_context_write(void *file, char *ubuf, se_ulong size)
     int n, r;
 
     (void)file;
-
-    /* 非特权透传零开销（同 /access）；特权才做旗清点与指纹巡检。 */
-    if (!se_gate_privileged())
-        goto fallback;
 
     if (g_recal_pending) {
         g_recal_pending = 0;
@@ -288,6 +283,17 @@ fallback:
         return ((long (*)(void *, char *, se_ulong))g_orig_context_write)
             (file, ubuf, size);
     return -1;
+}
+
+long se_context_write(void *file, char *ubuf, se_ulong size)
+{
+    if (!se_gate_privileged()) {
+        if (g_orig_context_write)
+            return ((long (*)(void *, char *, se_ulong))g_orig_context_write)
+                (file, ubuf, size);
+        return -1;
+    }
+    return se_context_write_priv(file, ubuf, size);
 }
 
 /* 装第二道门：/context */
@@ -406,17 +412,21 @@ int se_load_worker_start(void)
     return 0;
 }
 
-long se_load_write(void *file, char *ubuf, se_ulong size)
+static long se_load_passthrough(void *file, char *ubuf, se_ulong size)
+{
+    if (g_orig_load_write)
+        return ((long (*)(void *, char *, se_ulong))g_orig_load_write)
+            (file, ubuf, size);
+    return -1;
+}
+
+static __attribute__((noinline)) long
+se_load_write_priv(void *file, char *ubuf, se_ulong size)
 {
     se_u8 *blob = 0;
     long ret;
 
     (void)file;
-
-    if (!L.ok || !L.copy || g_degraded)
-        goto passthrough;
-    if (!p_kuid || ((se_u32 (*)(void))p_kuid)() >= 10000u)
-        goto passthrough;
 
     if (size == 0 || size > (se_ulong)SE_MAX_BIN) {
         ret = -7;
@@ -430,7 +440,7 @@ long se_load_write(void *file, char *ubuf, se_ulong size)
     }
     if (!p_copy_from_user) {
         se_free(blob);
-        goto passthrough;
+        return se_load_passthrough(file, ubuf, size);
     }
     if (((se_ulong)ubuf >> 48) == 0xffffu) {
         if (!se_kptr_ok((se_ulong)ubuf)) {
@@ -481,12 +491,15 @@ reject:
 reject0:
     pr_info("sehide: /load rejected rc=%ld (fail-closed)\n", ret);
     return ret;
+}
 
-passthrough:
-    if (g_orig_load_write)
-        return ((long (*)(void *, char *, se_ulong))g_orig_load_write)
-            (file, ubuf, size);
-    return -1;
+long se_load_write(void *file, char *ubuf, se_ulong size)
+{
+    if (!se_gate_privileged())
+        return se_load_passthrough(file, ubuf, size);
+    if (!L.ok || !L.copy || g_degraded)
+        return se_load_passthrough(file, ubuf, size);
+    return se_load_write_priv(file, ubuf, size);
 }
 
 int se_install_load_gate(void)
@@ -615,15 +628,16 @@ static long se_scan_val_slot(unsigned long obj, se_u32 span, se_u64 magic)
     return n == 1 ? hit : -1;
 }
 
-long se_policy_open_hook(void *inode, void *filp)
+static __attribute__((noinline)) long
+se_policy_open_priv(void *inode, void *filp)
 {
     long rc;
     se_u64 plm = 0;
 
     rc = ((long (*)(void *, void *))g_rp_bak_open)(inode, filp);
     if (rc)
-        return rc;                       /* 非特权等：原版 avc 拒，零干预 */
-    if (!se_gate_privileged() || !L.ok || !L.copy || !L.lenoff ||
+        return rc;
+    if (!L.ok || !L.copy || !L.lenoff ||
         L.bin_len < 65536u || L.bin_len > SE_MAX_BIN ||
         !p_vmalloc_user || !p_vfree) {
         return rc;                       /* 保持原版出厂快照 */
@@ -759,6 +773,13 @@ long se_policy_open_hook(void *inode, void *filp)
         g_rp_served++;
     }
     return rc;
+}
+
+long se_policy_open_hook(void *inode, void *filp)
+{
+    if (!se_gate_privileged())
+        return ((long (*)(void *, void *))g_rp_bak_open)(inode, filp);
+    return se_policy_open_priv(inode, filp);
 }
 
 int se_install_read_gate(void)

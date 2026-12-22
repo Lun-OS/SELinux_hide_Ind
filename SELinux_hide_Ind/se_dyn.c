@@ -20,6 +20,20 @@ struct se_dyn_rule {
     se_u32 mask;    /* policy 权限位 */
 };
 
+struct se_dyn_bdir {
+    se_u32 key;     /* (tgt << 16) | cls */
+    se_u32 start;
+    se_u32 n;
+};
+
+struct se_dyn_snap {
+    struct se_dyn_rule *rules;   /* 按 (tgt, cls, src) 排序 */
+    se_u32 nrules;
+    struct se_dyn_bdir *bdir;    /* 按 key 排序的桶目录 */
+    se_u32 nbuckets;
+    se_u32 cls_mask[SE_DYN_WORDS];
+};
+
 static struct se_dyn_rule *g_base;
 static se_u32 g_base_n;
 static se_u32 g_base_cap;
@@ -29,7 +43,9 @@ static struct se_dyn_rule *g_tab;
 static struct se_dyn_rule *g_tab_retired;
 static se_u32 g_tab_n;
 static se_u32 g_tab_cap;
-static se_u32 g_cls_mask[SE_DYN_WORDS];
+static struct se_dyn_snap *g_snap;
+static struct se_dyn_snap *g_snap_retired;
+static int g_dyn_dirty;
 static int g_rec_on;
 
 static se_u64 se_dyn_key(se_u32 src, se_u32 tgt, se_u32 cls)
@@ -82,6 +98,56 @@ static void se_dyn_sort(struct se_dyn_rule *a, se_u32 n)
         a[0] = a[i];
         a[i] = t;
         se_dyn_sift(a, 0, i);
+    }
+}
+
+static int se_dyn_snap_cmp(const struct se_dyn_rule *a,
+                           const struct se_dyn_rule *b)
+{
+    se_u64 ka = ((se_u64)a->tgt << 32) | ((se_u64)a->cls << 16) |
+                (se_u64)a->src;
+    se_u64 kb = ((se_u64)b->tgt << 32) | ((se_u64)b->cls << 16) |
+                (se_u64)b->src;
+
+    return ka < kb ? -1 : (ka > kb ? 1 : 0);
+}
+
+static void se_dyn_sift_snap(struct se_dyn_rule *a, se_u32 start, se_u32 end)
+{
+    se_u32 root = start;
+
+    for (;;) {
+        se_u32 child = root * 2u + 1u;
+        struct se_dyn_rule t;
+
+        if (child >= end)
+            return;
+        if (child + 1u < end &&
+            se_dyn_snap_cmp(&a[child], &a[child + 1u]) < 0)
+            child++;
+        if (se_dyn_snap_cmp(&a[root], &a[child]) >= 0)
+            return;
+        t = a[root];
+        a[root] = a[child];
+        a[child] = t;
+        root = child;
+    }
+}
+
+static void se_dyn_sort_snap(struct se_dyn_rule *a, se_u32 n)
+{
+    se_u32 i;
+
+    if (!n)
+        return;
+    for (i = n / 2u; i-- > 0u;)
+        se_dyn_sift_snap(a, i, n);
+    for (i = n - 1u; i > 0u; i--) {
+        struct se_dyn_rule t = a[0];
+
+        a[0] = a[i];
+        a[i] = t;
+        se_dyn_sift_snap(a, 0, i);
     }
 }
 
@@ -227,6 +293,17 @@ static int se_dyn_collect(se_u32 src, se_u32 tgt, se_u32 cls, se_u32 mask,
     return 0;
 }
 
+static void se_dyn_snap_free(struct se_dyn_snap *s)
+{
+    if (!s)
+        return;
+    if (s->rules)
+        se_free(s->rules);
+    if (s->bdir)
+        se_free(s->bdir);
+    se_free(s);
+}
+
 static void se_dyn_clear_all(void)
 {
     if (g_base)
@@ -235,6 +312,10 @@ static void se_dyn_clear_all(void)
         se_free(g_tab_retired);
     if (g_tab)
         se_free(g_tab);
+    if (g_snap_retired)
+        se_dyn_snap_free(g_snap_retired);
+    if (g_snap)
+        se_dyn_snap_free(g_snap);
     g_base = 0;
     g_base_n = 0;
     g_base_cap = 0;
@@ -243,7 +324,9 @@ static void se_dyn_clear_all(void)
     g_tab_retired = 0;
     g_tab_n = 0;
     g_tab_cap = 0;
-    memset(g_cls_mask, 0, sizeof(g_cls_mask));
+    g_snap = 0;
+    g_snap_retired = 0;
+    g_dyn_dirty = 0;
 }
 
 void se_dyn_reset(void)
@@ -313,7 +396,10 @@ static int se_dyn_add_delta(se_u32 src, se_u32 tgt, se_u32 cls, se_u32 bits)
         return 0;
     r = se_dyn_tab_find(src, tgt, cls);
     if (r) {
-        r->mask |= delta;
+        if (delta & ~r->mask) {
+            r->mask |= delta;
+            g_dyn_dirty = 1;
+        }
         return 0;
     }
     if (g_tab_n >= g_tab_cap && se_dyn_tab_grow())
@@ -324,8 +410,7 @@ static int se_dyn_add_delta(se_u32 src, se_u32 tgt, se_u32 cls, se_u32 bits)
     r->cls = (se_u16)cls;
     r->pad = 0;
     r->mask = delta;
-    if (cls < SE_DYN_WORDS * 32u)
-        g_cls_mask[cls >> 5u] |= 1u << (cls & 31u);
+    g_dyn_dirty = 1;
     return 0;
 }
 
@@ -336,16 +421,126 @@ static int se_dyn_delta_cb(se_u32 src, se_u32 tgt, se_u32 cls, se_u32 mask,
     return se_dyn_add_delta(src, tgt, cls, mask) ? -1 : 0;
 }
 
+static struct se_dyn_snap *se_dyn_snap_load(void)
+{
+    struct se_dyn_snap *s = g_snap;
+
+    __asm__ __volatile__("dmb ishld" ::: "memory");
+    return s;
+}
+
+static void se_dyn_snap_publish(struct se_dyn_snap *ns)
+{
+    if (g_snap_retired) {
+        se_dyn_snap_free(g_snap_retired);
+        g_snap_retired = 0;
+    }
+    g_snap_retired = g_snap;
+    __asm__ __volatile__("dmb ishst" ::: "memory");
+    g_snap = ns;
+    g_dyn_dirty = 0;
+}
+
+static int se_dyn_rebuild(void)
+{
+    struct se_dyn_snap *ns;
+    struct se_dyn_rule *rules;
+    struct se_dyn_bdir *bdir;
+    se_u32 i, n = 0, w, nb = 0, bi = 0;
+
+    if (!g_tab_n) {
+        se_dyn_snap_publish(0);
+        return 0;
+    }
+    ns = se_alloc(sizeof(*ns));
+    if (!ns)
+        return -1;
+    memset(ns, 0, sizeof(*ns));
+    rules = se_alloc((se_ulong)g_tab_n * sizeof(*rules));
+    if (!rules) {
+        se_free(ns);
+        return -1;
+    }
+    for (i = 0; i < g_tab_n; i++) {
+        if (g_tab[i].mask)
+            rules[n++] = g_tab[i];
+    }
+    if (!n) {
+        se_free(rules);
+        se_free(ns);
+        se_dyn_snap_publish(0);
+        return 0;
+    }
+    se_dyn_sort_snap(rules, n);
+    /* 同 key 合并，顺便压缩空/重复条目 */
+    w = 0;
+    for (i = 0; i < n; i++) {
+        if (w && rules[w - 1u].src == rules[i].src &&
+            rules[w - 1u].tgt == rules[i].tgt &&
+            rules[w - 1u].cls == rules[i].cls) {
+            rules[w - 1u].mask |= rules[i].mask;
+        } else {
+            if (w != i)
+                rules[w] = rules[i];
+            w++;
+        }
+    }
+    n = w;
+    for (i = 0; i < n;) {
+        se_u16 tgt = rules[i].tgt, cls = rules[i].cls;
+        se_u32 j = i + 1u;
+
+        while (j < n && rules[j].tgt == tgt && rules[j].cls == cls)
+            j++;
+        nb++;
+        i = j;
+    }
+    bdir = se_alloc((se_ulong)nb * sizeof(*bdir));
+    if (!bdir) {
+        se_free(rules);
+        se_free(ns);
+        return -1;
+    }
+    memset(bdir, 0, (se_ulong)nb * sizeof(*bdir));
+    for (i = 0; i < n;) {
+        se_u16 tgt = rules[i].tgt, cls = rules[i].cls;
+        se_u32 j = i + 1u;
+
+        while (j < n && rules[j].tgt == tgt && rules[j].cls == cls)
+            j++;
+        bdir[bi].key = ((se_u32)tgt << 16) | (se_u32)cls;
+        bdir[bi].start = i;
+        bdir[bi].n = j - i;
+        bi++;
+        if (cls < SE_DYN_WORDS * 32u)
+            ns->cls_mask[cls >> 5u] |= 1u << (cls & 31u);
+        i = j;
+    }
+    ns->rules = rules;
+    ns->nrules = n;
+    ns->bdir = bdir;
+    ns->nbuckets = nb;
+    se_dyn_snap_publish(ns);
+    return 0;
+}
+
 int se_dyn_merge_blob(void *pdb)
 {
+    int rc;
+
     if (!g_base_ok)
         return -1;
-    return se_dyn_walk_avtab(pdb, se_dyn_delta_cb, 0);
+    rc = se_dyn_walk_avtab(pdb, se_dyn_delta_cb, 0);
+    if (!rc && g_dyn_dirty && se_dyn_rebuild())
+        pr_info("sehide: dyn snapshot build failed\n");
+    return rc;
 }
 
 int se_dyn_active(void)
 {
-    return g_tab_n && L.copy;
+    struct se_dyn_snap *s = se_dyn_snap_load();
+
+    return s && s->nrules && L.copy;
 }
 
 void se_dyn_begin_record(void)
@@ -356,6 +551,8 @@ void se_dyn_begin_record(void)
 void se_dyn_end_record(void)
 {
     g_rec_on = 0;
+    if (g_dyn_dirty && se_dyn_rebuild())
+        pr_info("sehide: dyn snapshot build failed\n");
 }
 
 void se_dyn_note_change(void *pdb, se_u32 src, se_u32 tgt, se_u32 cls,
@@ -373,31 +570,58 @@ void se_dyn_note_change(void *pdb, se_u32 src, se_u32 tgt, se_u32 cls,
         return;
     }
     r = se_dyn_tab_find(src, tgt, cls);
-    if (r)
+    if (r && (r->mask & bits)) {
         r->mask &= ~bits;
+        g_dyn_dirty = 1;
+    }
 }
 
 int se_dyn_class_wanted(se_u32 pol_cls)
 {
-    if (!g_tab_n || !L.copy || !pol_cls ||
+    struct se_dyn_snap *s = se_dyn_snap_load();
+
+    if (!s || !s->nrules || !L.copy || !pol_cls ||
         pol_cls >= SE_DYN_WORDS * 32u)
         return 0;
-    return (g_cls_mask[pol_cls >> 5u] >> (pol_cls & 31u)) & 1u;
+    return (s->cls_mask[pol_cls >> 5u] >> (pol_cls & 31u)) & 1u;
 }
 
 int se_dyn_match(se_u32 src, se_u32 tgt, se_u32 pol_cls, se_u32 polreq)
 {
-    struct se_dyn_rule *tab = g_tab;
-    se_u32 n = g_tab_n;
-    se_u32 i;
+    struct se_dyn_snap *s = se_dyn_snap_load();
+    struct se_dyn_bdir *bd;
+    se_u32 key, lo, hi, mid;
 
-    if (!n || !tab || !L.copy || !polreq || !src || !tgt || !pol_cls ||
+    if (!s || !s->nrules || !s->rules || !s->bdir || !L.copy ||
+        !polreq || !src || !tgt || !pol_cls ||
         src > 65535u || tgt > 65535u || pol_cls > 65535u)
         return 0;
-    for (i = 0; i < n; i++) {
-        if (tab[i].src == (se_u16)src && tab[i].tgt == (se_u16)tgt &&
-            tab[i].cls == (se_u16)pol_cls)
-            return (polreq & ~tab[i].mask) == 0;
+    key = ((se_u32)(se_u16)tgt << 16) | (se_u16)pol_cls;
+    lo = 0;
+    hi = s->nbuckets;
+    while (lo < hi) {
+        mid = lo + ((hi - lo) >> 1u);
+        if (s->bdir[mid].key == key) {
+            bd = &s->bdir[mid];
+            goto found;
+        }
+        if (s->bdir[mid].key < key)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    return 0;
+found:
+    lo = bd->start;
+    hi = lo + bd->n;
+    while (lo < hi) {
+        mid = lo + ((hi - lo) >> 1u);
+        if (s->rules[mid].src == (se_u16)src)
+            return (polreq & ~s->rules[mid].mask) == 0;
+        if (s->rules[mid].src < (se_u16)src)
+            lo = mid + 1u;
+        else
+            hi = mid;
     }
     return 0;
 }

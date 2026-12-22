@@ -113,8 +113,7 @@ long se_status_read(void *file, char *ubuf, se_ulong count, se_u64 *ppos)
     se_u64 off;
     se_ulong n;
 
-    if (g_status_ready && p_kuid &&
-        ((se_u32 (*)(void))p_kuid)() >= 10000u) {
+    if (g_status_ready && p_kuid && se_current_uid() >= 10000u) {
         /* 先刷新内核页再取快照：随后 mmap 看到的序列不会新于本次 read */
         se_status_page_write();
         off = *ppos;
