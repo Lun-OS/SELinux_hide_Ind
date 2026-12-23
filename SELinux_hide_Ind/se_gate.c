@@ -2,6 +2,62 @@
 /* se_gate：问门（/access /context）+ 写门（/load） */
 #include "sehide.h"
 
+int g_uid_fast;
+se_u32 g_uid_cred_off;
+se_u32 g_uid_uid_off;
+
+/* 初始化期一次性解析 BTF 偏移并自检；热路径只做直接读取，失败回退 p_kuid。 */
+void se_query_uid_init(void)
+{
+    unsigned long a_avail = symbol_lookup_name("kp_btf_available");
+    unsigned long a_off = symbol_lookup_name("kp_btf_member_offset");
+    unsigned long a_size = symbol_lookup_name("kp_btf_type_size");
+    long co, uo, ts, cs;
+    se_ulong task = 0;
+    void *cred = 0;
+    se_u32 direct_uid, kp_uid;
+
+    g_uid_fast = 0;
+    g_uid_cred_off = 0;
+    g_uid_uid_off = 0;
+    if (!p_kuid || !a_avail || !a_off || !a_size)
+        goto out;
+    if (!((int (*)(void))a_avail)())
+        goto out;
+    co = ((long (*)(const char *, const char *))a_off)
+        ("task_struct", "cred");
+    uo = ((long (*)(const char *, const char *))a_off)("cred", "uid");
+    ts = ((long (*)(const char *))a_size)("task_struct");
+    cs = ((long (*)(const char *))a_size)("cred");
+    if (co < 0 || uo < 0 || ts <= 0 || cs <= 0 ||
+        co > 0xffff || uo > 0xffff)
+        goto out;
+    if ((unsigned long)co + 8u > (unsigned long)ts ||
+        (unsigned long)uo + 4u > (unsigned long)cs)
+        goto out;
+
+    g_uid_cred_off = (se_u32)co;
+    g_uid_uid_off = (se_u32)uo;
+    __asm__ __volatile__("mrs %0, sp_el0" : "=r"(task));
+    if (!task)
+        goto bad;
+    cred = *(volatile void **)(task + (se_ulong)co);
+    if (!cred)
+        goto bad;
+    direct_uid = *(volatile se_u32 *)((se_ulong)cred + (se_ulong)uo);
+    kp_uid = ((se_u32 (*)(void))p_kuid)();
+    if (direct_uid != kp_uid)
+        goto bad;
+    g_uid_fast = 1;
+    goto out;
+bad:
+    g_uid_cred_off = 0;
+    g_uid_uid_off = 0;
+out:
+    pr_info("sehide: query uid fast=%d cred_off=%u uid_off=%u\n",
+            g_uid_fast, g_uid_cred_off, g_uid_uid_off);
+}
+
 void *g_orig_access_write;
 void *g_orig_context_write;
 
@@ -163,7 +219,8 @@ fallback:
     return -1;
 }
 
-long se_access_write(void *file, char *ubuf, se_ulong size)
+static __attribute__((noinline)) long
+se_access_write_uid_slow(void *file, char *ubuf, se_ulong size)
 {
     if (!se_gate_privileged()) {
         if (g_orig_access_write)
@@ -172,6 +229,18 @@ long se_access_write(void *file, char *ubuf, se_ulong size)
         return -1;
     }
     return se_access_write_priv(file, ubuf, size);
+}
+
+long se_access_write(void *file, char *ubuf, se_ulong size)
+{
+    if (!g_uid_fast)
+        return se_access_write_uid_slow(file, ubuf, size);
+    if (se_query_uid_read_fast() < 10000u)
+        return se_access_write_priv(file, ubuf, size);
+    if (g_orig_access_write)
+        return ((long (*)(void *, char *, se_ulong))g_orig_access_write)
+            (file, ubuf, size);
+    return -1;
 }
 
 
@@ -285,7 +354,8 @@ fallback:
     return -1;
 }
 
-long se_context_write(void *file, char *ubuf, se_ulong size)
+static __attribute__((noinline)) long
+se_context_write_uid_slow(void *file, char *ubuf, se_ulong size)
 {
     if (!se_gate_privileged()) {
         if (g_orig_context_write)
@@ -294,6 +364,18 @@ long se_context_write(void *file, char *ubuf, se_ulong size)
         return -1;
     }
     return se_context_write_priv(file, ubuf, size);
+}
+
+long se_context_write(void *file, char *ubuf, se_ulong size)
+{
+    if (!g_uid_fast)
+        return se_context_write_uid_slow(file, ubuf, size);
+    if (se_query_uid_read_fast() < 10000u)
+        return se_context_write_priv(file, ubuf, size);
+    if (g_orig_context_write)
+        return ((long (*)(void *, char *, se_ulong))g_orig_context_write)
+            (file, ubuf, size);
+    return -1;
 }
 
 /* 装第二道门：/context */
@@ -775,11 +857,21 @@ se_policy_open_priv(void *inode, void *filp)
     return rc;
 }
 
-long se_policy_open_hook(void *inode, void *filp)
+static __attribute__((noinline)) long
+se_policy_open_uid_slow(void *inode, void *filp)
 {
     if (!se_gate_privileged())
         return ((long (*)(void *, void *))g_rp_bak_open)(inode, filp);
     return se_policy_open_priv(inode, filp);
+}
+
+long se_policy_open_hook(void *inode, void *filp)
+{
+    if (!g_uid_fast)
+        return se_policy_open_uid_slow(inode, filp);
+    if (se_query_uid_read_fast() < 10000u)
+        return se_policy_open_priv(inode, filp);
+    return ((long (*)(void *, void *))g_rp_bak_open)(inode, filp);
 }
 
 int se_install_read_gate(void)

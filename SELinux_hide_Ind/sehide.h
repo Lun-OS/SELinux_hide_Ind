@@ -304,6 +304,21 @@ static inline int se_gate_privileged(void)
 {
     return se_current_uid() < 10000u;
 }
+
+extern int g_uid_fast;
+extern se_u32 g_uid_cred_off;
+extern se_u32 g_uid_uid_off;
+void se_query_uid_init(void);
+
+/* 仅在 g_uid_fast 为真时调用；偏移已在 install 期校验。 */
+static inline se_u32 se_query_uid_read_fast(void)
+{
+    se_ulong task, cred;
+
+    __asm__ __volatile__("mrs %0, sp_el0" : "=r"(task));
+    cred = *(volatile se_ulong *)(task + (se_ulong)g_uid_cred_off);
+    return *(volatile se_u32 *)(cred + (se_ulong)g_uid_uid_off);
+}
 extern unsigned long p_set_sec_override;   /* 内核 set_security_override（组件域切轨） */
 extern unsigned long p_vfs_setxattr;       /* vfs_setxattr（壳打标改写入口） */
 

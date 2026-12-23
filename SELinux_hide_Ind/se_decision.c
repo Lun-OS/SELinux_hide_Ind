@@ -101,7 +101,7 @@ void se_ksu_recal(void);  /* 前向声明：g_scm_addr 就绪即建 KSU 规则�
                            * deferred——se_perm_tab_build 尾部补建，幂等）。
                            * 定义在本文件 KSU 段。 */
 
-#define SE_CLS_MAX   96u    /* 翻译表覆盖上限（钩子层类号安全界） */
+#define SE_CLS_MAX   128u   /* 翻译表覆盖上限（钩子层类号安全界） */
 #define SE_SCM_SZ    272u   /* sizeof(struct security_class_mapping)
                              * = 8 + (4*8+1)*8，4.19/6.1 avc_ss.h 逐字同构 */
 #define SE_PERM_MAX  32u

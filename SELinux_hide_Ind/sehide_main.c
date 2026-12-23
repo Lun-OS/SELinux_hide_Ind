@@ -131,6 +131,7 @@ int se_install_engine(void)
         se_selftest();
         if (se_shell_install())
             pr_info("sehide: shell compat off (install failed)\n");
+        se_query_uid_init();
 
         /* ---- 门 ---- */
         if (se_install_gate())
@@ -424,9 +425,13 @@ static long sehide_event(const char *event, const char *args, void *__user reser
         !se_streq(event, "late-init") && !se_streq(event, "boot-completed"))
         return 0;
 
-    pr_info("sehide: event %s, installing bprm hook (engine deferred to first exec)\n",
-            event);
-    se_install_hook_early();
+    if (!g_hook_done) {
+        pr_info("sehide: event %s, installing bprm hook (engine deferred to first exec)\n",
+                event);
+        se_install_hook_early();
+    } else {
+        pr_info("sehide: event %s, bprm hook already installed\n", event);
+    }
     return 0;
 }
 
