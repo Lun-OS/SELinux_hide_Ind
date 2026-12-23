@@ -160,14 +160,14 @@ static int seg_val(void *pdb, se_u32 idx, const char *seg, se_u32 *out)
  * selftest rc=-95、su sid 兜底解析失败）。≥5 段才是真正异常。
  * 原地改写 buf 与内核原版契约一致。
  */
-int se_parse_ctx(char *buf, void *ctxbuf)
+int se_parse_ctx_at(void *pdb, char *buf, void *ctxbuf)
 {
     static const se_u32 symidx[3] = { SE_SYM_USER, SE_SYM_ROLE, SE_SYM_TYPE };
     char *seg[5];
     se_u8 *ctx = ctxbuf;
     int i, n = 1;
 
-    if (!buf || !ctxbuf || !L.copy || !L.symtab_off)
+    if (!buf || !ctxbuf || !pdb || !L.symtab_off)
         return -1;
 
     memset(ctxbuf, 0, SE_CTX_BUF);   /* range/str 区域清零，防栈残留进 compute_av */
@@ -197,7 +197,7 @@ int se_parse_ctx(char *buf, void *ctxbuf)
 
     for (i = 0; i < 3; i++) {
         se_u32 v = 0;
-        int rc = seg_val(L.copy, symidx[i], seg[i], &v);
+        int rc = seg_val(pdb, symidx[i], seg[i], &v);
 
         if (rc)
             return rc;
@@ -205,6 +205,11 @@ int se_parse_ctx(char *buf, void *ctxbuf)
     }
     se_wr32(ctx + 12, 0u);      /* len=0：无串缓存标记 */
     return 0;
+}
+
+int se_parse_ctx(char *buf, void *ctxbuf)
+{
+    return se_parse_ctx_at(L.copy, buf, ctxbuf);
 }
 
 /*

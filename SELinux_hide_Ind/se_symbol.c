@@ -143,6 +143,8 @@ unsigned long se_sym(const char *name)
 static const char *const se_lto_suffix_syms[] = {
     "context_struct_compute_av",
     "evaluate_cond_nodes",
+    "security_compute_av",
+    "selinux_inode_setsecurity",
     (char *)0,
 };
 
@@ -277,6 +279,7 @@ unsigned long p_kfree;
  */
 unsigned long p_avc_reset;
 unsigned long p_avc_struct;
+unsigned long p_avc_seqno;
 
 struct sym_slot syms[NSYM] = {
     { "selinux_state", 0, "" },
@@ -330,17 +333,20 @@ unsigned long p_kp_unhook;
  */
 unsigned long p_kuid;
 unsigned long p_set_sec_override;   /* 组件域切轨用（设备 kallsyms T 实证） */
-unsigned long p_vfs_setxattr;       /* 壳打标改写入口 */
+unsigned long p_security_compute_av;
+unsigned long p_sel_inode_setsecurity;
+unsigned long p_sidtab_entry_force;
+unsigned long p_sidtab_search_force;
+unsigned long p_ctx_to_sid_force;
+unsigned long p_capable;
+unsigned long p_rcu_read_lock;
+unsigned long p_rcu_read_unlock;
 /* 新增（改①②）：定义补齐（sehide.h 仅 extern） */
 unsigned long p_sel_write_load;
 unsigned long p_copy_from_user;
 unsigned long p_filp_open;
 unsigned long p_filp_close;
 unsigned long p_kernel_read;
-unsigned long p_sel_read_status;   /* status 冻结 */
-unsigned long p_status_ops;        /* sel_handle_status_ops（r 段数据符号） */
-unsigned long p_status_page_fn;    /* selinux_kernel_status_page（T 段） */
-unsigned long p_page_address;      /* page_address（T 段） */
 
 /* 影子页/坐标系（定义） */
 unsigned long p_sel_load_ops;
@@ -522,9 +528,17 @@ void se_bind_symbols(void)
      */
     p_avc_reset      = se_sym("avc_ss_reset");
     p_avc_struct     = se_sym("selinux_avc");
+    p_avc_seqno      = se_sym("avc_policy_seqno");
     p_get_perms      = se_sym("security_get_permissions");
     p_kfree          = se_sym("kfree");
-    p_vfs_setxattr   = se_sym("vfs_setxattr");
+    p_security_compute_av = se_sym("security_compute_av");
+    p_sel_inode_setsecurity = se_sym("selinux_inode_setsecurity");
+    p_sidtab_entry_force = se_sym("sidtab_search_entry_force");
+    p_sidtab_search_force = se_sym("sidtab_search_force");
+    p_ctx_to_sid_force = se_sym("security_context_to_sid_force");
+    p_capable = se_sym("capable");
+    p_rcu_read_lock = se_sym("__rcu_read_lock");
+    p_rcu_read_unlock = se_sym("__rcu_read_unlock");
     p_copy_from_user = se_sym("copy_from_user");
     if (!p_copy_from_user)
         p_copy_from_user = se_sym("_copy_from_user");
@@ -537,12 +551,6 @@ void se_bind_symbols(void)
     p_filp_open      = se_sym("filp_open");
     p_filp_close     = se_sym("filp_close");
     p_kernel_read    = se_sym("kernel_read");   /* 改①：批量规则文件读取 */
-    p_sel_read_status = se_sym("sel_read_handle_status");   /* status 冻结 */
-    p_status_ops      = se_sym("sel_handle_status_ops");    /* fops 数据符号 */
-    /* status 页冻结：把快照写回内核自己的状态页，read/mmap 同源。
-     * 两个符号都是 T 段常驻函数（page_address 导出，status_page 非 static）。 */
-    p_status_page_fn  = se_sym("selinux_kernel_status_page");
-    p_page_address    = se_sym("page_address");
     p_kvfree         = se_sym("kvfree");
     if (!p_kvfree)
         p_kvfree     = p_kfree;

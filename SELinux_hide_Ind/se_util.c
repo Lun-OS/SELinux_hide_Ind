@@ -162,6 +162,25 @@ int se_memeq(const void *a, const void *b, se_u32 n)
     return 1;
 }
 
+int se_insn_pc_related(se_u32 inst)
+{
+    se_u32 op = inst >> 26u;
+    se_u32 top = inst >> 24u;
+
+    if (op == 0x05u || op == 0x25u)
+        return 1;
+    if ((inst & 0xFF000010u) == 0x54000000u)
+        return 1;
+    if (top == 0x10u || top == 0x90u)
+        return 1;
+    if (top == 0x18u || top == 0x58u || top == 0x98u ||
+        top == 0xD8u || top == 0x1Cu || top == 0x5Cu || top == 0x9Cu)
+        return 1;
+    if (top == 0x34u || top == 0x35u || top == 0x36u || top == 0x37u)
+        return 1;
+    return 0;
+}
+
 int se_parse3(char *buf, char **a, char **b, char **c)
 {
     char *p = buf;

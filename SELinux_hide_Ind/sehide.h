@@ -93,6 +93,7 @@ typedef long long se_s64;
 #define SE_KVER_58    VERSION(5, 8, 0)
 #define SE_KVER_64    VERSION(6, 4, 0)
 #define SE_KVER_613   VERSION(6, 13, 0)
+#define SE_KVER_617   VERSION(6, 17, 0)
 
 /* avc_denied 的三种参数形状（参数顺序逐字取自各 tag 的 avc.c） */
 enum se_aden_shape {
@@ -165,16 +166,6 @@ struct sym_slot {
     const char *name;
     unsigned long addr;
     char matched[48];
-};
-
-#define SE_SHELL_MAX_TYPES 4u
-#define SE_SHELL_CTX_MAX   256u
-#define SE_SHELL_NAME_MAX  32u
-
-struct se_shell_cache {
-    void  *pdb;
-    se_u32 n;
-    se_u32 vals[SE_SHELL_MAX_TYPES];
 };
 
 struct walk_ctx {
@@ -291,6 +282,7 @@ extern unsigned long p_get_perms;
 extern unsigned long p_kfree;
 extern unsigned long p_avc_reset;
 extern unsigned long p_avc_struct;
+extern unsigned long p_avc_seqno;
 extern unsigned long p_kp_hook;
 extern unsigned long p_kp_unhook;
 extern unsigned long p_kuid;
@@ -320,23 +312,23 @@ static inline se_u32 se_query_uid_read_fast(void)
     return *(volatile se_u32 *)(cred + (se_ulong)g_uid_uid_off);
 }
 extern unsigned long p_set_sec_override;   /* 内核 set_security_override（组件域切轨） */
-extern unsigned long p_vfs_setxattr;       /* vfs_setxattr（壳打标改写入口） */
 
-/* ---------------- se_shell.c ----------------
- * su_key 固定承载壳：vfs_setxattr 改写 + 副本类型缓存；拒绝期查询在
- * se_decision.c（直接访问 g_cls_pol/g_perm_bit/g_nperm_tab）。 */
-extern se_u32 g_shell_sid;
-extern se_u32 g_shell_type;
-extern se_u32 g_shell_user;
-extern se_u32 g_shell_role;
-extern int    g_shell_on;
-int  se_shell_install(void);
-void se_shell_uninstall(void);
-void se_shell_recalibrate(void);
-void se_shell_cache_flush(void);
-int  se_shell_denied(se_u32 ssid, se_u32 tsid, se_u32 tclass, se_u32 requested);
-int  se_shell_sid_is(se_u32 sid, se_u32 *user, se_u32 *role, se_u32 *type);
-/* 新增绑定（改①②）：写劫持与内核文件读取 */
+/* ---------------- se_avc.c（副本决策 / 虚拟 type） ---------------- */
+extern unsigned long p_security_compute_av;
+extern unsigned long p_sel_inode_setsecurity;
+extern unsigned long p_sidtab_entry_force;
+extern unsigned long p_sidtab_search_force;
+extern unsigned long p_ctx_to_sid_force;
+extern unsigned long p_capable;
+extern unsigned long p_rcu_read_lock;
+extern unsigned long p_rcu_read_unlock;
+int se_avc_install(void);
+void se_avc_uninstall(void);
+int se_avc_ready(void);
+int se_perm_tab_build(void);
+int se_perm_tab_ready(void);
+void se_copy_free_all(void);
+/* 写劫持与内核文件读取 */
 extern unsigned long p_sel_write_load;
 extern unsigned long p_copy_from_user;
 extern unsigned long p_filp_open;
@@ -410,8 +402,6 @@ extern int g_su_ctx_ok;
 extern void *volatile g_seen_avtab;
 extern void *g_avnode_orig;
 
-extern void *g_copy_prev;   /* 副本换代：上代指针（se_policydb.c 定义） */
-
 /* ---------------- se_policydb.c ---------------- */
 int se_set_permissive(void *policydb, se_u32 perm_off, se_u32 type);
 void *se_sym_search(void *sym, const char *name);
@@ -425,40 +415,19 @@ int se_perm_mask_name(void *pdb, const char *cls, const char *perm, se_u32 *out)
 int se_add_allow_at(void *pdb, se_u32 src, se_u32 tgt, se_u32 cls, se_u32 bits);
 int se_clear_allow_at(void *pdb, se_u32 src, se_u32 tgt, se_u32 cls, se_u32 bits);
 
-/* ---------------- se_decision.c（决策面翻转） ----------------
- * live 归零后的 su/组件域放行通道：唯一 hook = avc_denied 收口的
- * 自建叠加（patch_config 双源互证 + 内核 aarch64_insn_patch_text 写
- * KP replace 入口 + 活体自检，不调用 KP hook()，KP 引擎内部行为零依赖）。
- * replace 语义：非特权（uid≥10000）零干预直通原生；特权 outbound
- * （源=su/comp）全类 / inbound 白名单六类 → 改 avd + return 0，不写缓存。
- * 原理与撤销理由见 se_decision.c 头注释（全 verbatim）。 */
-int se_decision_install(void);   /* install 期调用；g_su_sid/g_comp_sid 标定之后 */
-void se_decision_uninstall(void); /* 模块卸载：patch_text 恢复 KP replace 前缀 */
-void se_decision_recalibrate(void); /* policy 重载后刷新 inbound 白名单 */
-int se_perm_tab_build(void);     /* secclass_map 预建翻译表（build_copy 尾） */
-int se_perm_tab_ready(void);     /* 表就绪查询 */
-int se_copy_query_allow(se_u32 ssid, se_u32 tsid, se_u32 tclass,
-                        se_u32 requested);   /* 副本收口查询（钩子层语义入参） */
-int se_decision_ready(void);     /* 挂载 + 活体自检都通过才为 1 */
-int se_decision_enabled(void);   /* status 面板用 */
-void se_sid_cache_flush(void);
-int se_sid_ctx_resolve(se_u32 sid, void **ctxp, se_u32 *user, se_u32 *role,
-                       se_u32 *type, se_u32 *len);
+/* ---------------- se_policydb.c / se_avc.c 副本生命周期 ---------------- */
 se_u32 se_sym_nprim(const se_u8 *pdb, se_u32 idx);
 void se_retire_copy(void *fresh);
 se_u32 se_copy_attrs(void *pdb, se_u32 *out, se_u32 cap);
 int se_build_copy(void);
-int se_stamp_rules(void *pdb);   /* 新增：在给定副本上重打引擎规则（build_copy / load 门共用） */
-int se_role_bits(int value);     /* 新增：live 的 role 条件位 */
+int se_stamp_rules(void *pdb);
 int se_absorb_blob(const se_u8 *blob, se_u32 blen);
-int se_load_worker_start(void);  /* blob 新增类型声明注入 live */
-/* se_allow_transition（早期死代码，全工程无调用点）已删 —— transition 放行
- * 由 se_decision.c 的决策面翻转覆盖（hooks.c binder 检查的 avc_has_perm
- * denied 落入 avc_denied 收口，tsid==su 翻转放行）。 */
+int se_load_worker_start(void);
 
 /* ---------------- se_render.c ---------------- */
 int se_ctx_to_sid(const char *s, se_u32 *sid_out);
 int se_parse_ctx(char *buf, void *ctxbuf);
+int se_parse_ctx_at(void *pdb, char *buf, void *ctxbuf);
 int se_ctx_to_str(void *ctx, char *out, se_u32 outlen);
 int se_compute_av(void *sctx, void *tctx, se_u32 tclass,
                   se_u32 *allowed, se_u32 *flags, se_u32 *avd5);
@@ -476,17 +445,9 @@ int se_install_load_gate(void);                              /* 新增 */
 void se_uninstall_gates(void);                               /* 卸载还原门槽位 */
 void se_uninstall_hook(void);                                /* 卸载还原 bprm 钩子槽位 */
 
-/* ---------------- se_status.c（status 页冻结） ---------------- */
-extern unsigned long p_sel_read_status;
-extern unsigned long p_status_ops;
-extern unsigned long p_status_page_fn;   /* selinux_kernel_status_page（T 段） */
-extern unsigned long p_page_address;     /* page_address（T 段） */
-int se_status_install(void);
-int se_status_ready(void);
 int se_install_read_gate(void);  /* /policy 读门——特权读策略答副本序列化 */
 unsigned long se_sym_via_enum(const char *name);  /* KP 全表枚举解析（D 段可靠） */
 int se_insn_pc_related(se_u32 inst);              /* PC 相关指令判定（决策面/读门共用） */
-void se_status_restore(void);
 extern void *g_orig_access_write;
 extern void *g_orig_context_write;
 extern void *g_orig_load_write;
@@ -558,18 +519,6 @@ extern int g_eco_loaded;   /* 生态重载已发生 */
 
 /* ---------------- se_rules.c ---------------- */
 long se_handle_sepolicy(const se_u8 *payload, se_u32 len);
-
-/* ---------------- se_dyn.c（副本新增 ALLOW 规则记录表） ---------------- */
-void se_dyn_reset(void);
-int se_dyn_capture_base(void *pdb);
-int se_dyn_merge_blob(void *pdb);
-int se_dyn_active(void);
-void se_dyn_begin_record(void);
-void se_dyn_end_record(void);
-void se_dyn_note_change(void *pdb, se_u32 src, se_u32 tgt, se_u32 cls,
-                        se_u32 bits, int deny);
-int se_dyn_class_wanted(se_u32 pol_cls);
-int se_dyn_match(se_u32 src, se_u32 tgt, se_u32 pol_cls, se_u32 polreq);
 
 /* ---------------- sehide_main.c ---------------- */
 int se_install_engine(void);   /* 由 se_bprm_wrap 首触（进程上下文）调用 */

@@ -115,22 +115,14 @@ int se_install_engine(void)
             pr_info("sehide: comp sid=%u (%s)\n", g_comp_sid, g_comp_ctx);
         }
 
-        /* 决策面挂载 + 活体自检。失败 = 降级（DEGRADED）：门照装——
-         * 拦生态注入是 live 干净的硬需求，门必须先于/独立于决策面
-         * 在岗，否则生态注入裸奔落 live，非特权 oracle 全可见；
-         * 翻转缺失（su 功能缺）显性化；副本不打 inbound stamp（oracle 与
-         * 实际一致保持在出厂语义侧）。 */
-        if (se_decision_install())
-            pr_info("sehide: decision-plane unavailable, DEGRADED "
-                    "(gates on, live stock, no flip)\n");
+        if (se_build_copy())
+            pr_info("sehide: copy build failed\n");
+        else if (se_avc_install())
+            pr_info("sehide: avc decision hook unavailable (gates on, live stock)\n");
         else
-            pr_info("sehide: live clean (decision-plane flip covers comp %s type %u)\n",
+            pr_info("sehide: live clean (copy decision covers comp %s type %u)\n",
                     g_comp_ctx, g_comp_type);
-
-        se_build_copy();      /* 副本按 se_decision_ready() 决定 inbound stamp */
         se_selftest();
-        if (se_shell_install())
-            pr_info("sehide: shell compat off (install failed)\n");
         se_query_uid_init();
 
         /* ---- 门 ---- */
@@ -159,12 +151,6 @@ int se_install_engine(void)
         if (se_install_read_gate())
             pr_info("sehide: gate read not installed\n");
 
-        /* status 页冻结门：非特权（uid>=10000）读到冻结的出厂快照
-         * （policyload=1 / 真 enforcing），特权透传真实值——出厂覆盖
-         * live 走内核重载推高 policyload 时的前置保险。 */
-        if (se_status_install())
-            pr_info("sehide: status freeze not installed\n");
-
         /*
          * bprm 钩子保留为"首触安装触发器 + 纯透传"（root 走 KP 核心
          * supercall，不依赖 bprm 放行，也绝不写 live 规则）。
@@ -191,7 +177,6 @@ int se_install_engine(void)
 
     pr_info("sehide: avtab search=%d add=%d\n",
             p_avtab_search ? 1 : 0, p_avtab_add ? 1 : 0);
-    se_avc_flush_after_recal();
     pr_info("sehide: engine up\n");
     return 0;
 }
@@ -371,34 +356,21 @@ long sehide_exit(void *__user reserved)
     (void)reserved;
     pr_info("sehide: exit\n");
 
-    /* 先撤壳改写钩子，避免退出过程继续把新文件标成壳类型 */
-    se_shell_uninstall();
-
     /* 先停旗排水 worker（其回调引用模块内存，必须最先退出） */
     se_recal_worker_stop();
 
     /* 影子页还原（BBM 换回原描述符 + 释放影子页） */
     se_shadow_remove_all();
 
-    /* 决策面卸载（恢复 KP replace 入口前缀，与挂载相反的顺序纪律） */
-    se_decision_uninstall();
+    /* AVC 决策 hook 卸载并清空缓存，避免卸载后残留副本答案。 */
+    se_avc_uninstall();
 
     /* 门与 bprm 钩子槽位写回原函数，模块退出后零悬空指针 */
     se_uninstall_gates();
     se_uninstall_hook();
 
-    /*
-     * 释放两代副本。门卸载后不再有人无锁读
-     * L.copy，此刻立即析构是安全的；延迟一代只是运行期换代的纪律。
-     */
-    if (L.copy && p_pdb_destroy)
-        ((void (*)(void *))p_pdb_destroy)(L.copy);
-    se_free(L.copy);
-    L.copy = 0;
-    if (g_copy_prev && p_pdb_destroy)
-        ((void (*)(void *))p_pdb_destroy)(g_copy_prev);
-    se_free(g_copy_prev);
-    g_copy_prev = 0;
+    /* 所有挂点已撤，释放当前副本与全部 retired 副本。 */
+    se_copy_free_all();
     return 0;
 }
 /*

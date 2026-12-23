@@ -277,7 +277,6 @@ long se_handle_sepolicy(const se_u8 *payload, se_u32 len)
     cursor.cur = payload;
     cursor.end = payload + len;
 
-    se_dyn_begin_record();
     while (cursor.cur < cursor.end) {
         int expected_argc, a;
         int rc = sepol_read_cmd_header(&cursor, &header);
@@ -315,9 +314,8 @@ long se_handle_sepolicy(const se_u8 *payload, se_u32 len)
         cmd_index++;
     }
 
-    se_dyn_end_record();
-
-    /* Nothing to flush: the copy is only ever read by the renderer. */
+    /* Rules changed in place: drop cached AVC decisions built from the old copy. */
+    se_avc_flush_after_recal();
     g_recal_busy = 0;
     pr_info("sehide: sepol batch done cmds=%u ok=%u (copy only, live untouched)\n",
             cmd_index, ok_count);

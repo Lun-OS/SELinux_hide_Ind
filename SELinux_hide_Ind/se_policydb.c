@@ -333,11 +333,7 @@ static int se_add_allow_impl(void *pdb, se_u32 src, se_u32 tgt, se_u32 cls,
 
 int se_add_allow_at(void *pdb, se_u32 src, se_u32 tgt, se_u32 cls, se_u32 bits)
 {
-    int rc = se_add_allow_impl(pdb, src, tgt, cls, bits);
-
-    if (!rc)
-        se_dyn_note_change(pdb, src, tgt, cls, bits, 0);
-    return rc;
+    return se_add_allow_impl(pdb, src, tgt, cls, bits);
 }
 
 /*
@@ -391,11 +387,7 @@ static int se_clear_allow_impl(void *pdb, se_u32 src, se_u32 tgt, se_u32 cls,
 int se_clear_allow_at(void *pdb, se_u32 src, se_u32 tgt, se_u32 cls,
                       se_u32 bits)
 {
-    int rc = se_clear_allow_impl(pdb, src, tgt, cls, bits);
-
-    if (!rc)
-        se_dyn_note_change(pdb, src, tgt, cls, bits, 1);
-    return rc;
+    return se_clear_allow_impl(pdb, src, tgt, cls, bits);
 }
 
 
@@ -408,16 +400,6 @@ se_u32 se_sym_nprim(const se_u8 *pdb, se_u32 idx)
         return 0;
     return se_rd32(pdb + off);
 }
-
-/*
- * 副本换代（对齐 LKM ksu_se_rebuild 的延迟一代释放）：
- * 门处理器无锁读 L.copy，拿指针和解引用之间副本可能被换掉 —— 立即
- * 析构上一份就是 UAF。规则：先把新副本挂上 L.copy，旧的挂到
- * g_copy_prev；析构 g_copy_prev（上上代），此刻最早读走旧指针的 CPU
- * 也已完成（门是极短临界区），上上代必然无人引用。
- */
-void *g_copy_prev;
-
 
 void *g_rp_mirror;                      /* 镜像缓冲（vmalloc_user 持久块） */
 se_u32 g_rp_mirror_len;                 /* 镜像有效长度；0=无效 */
@@ -458,17 +440,49 @@ static void se_mirror_capture(void *pdb)
     pr_info("sehide: mirror captured (len=%u)\n", g_rp_mirror_len);
 }
 
+struct se_copy_retired {
+    struct se_copy_retired *next;
+    void *pdb;
+};
+
+static struct se_copy_retired *g_copy_retired;
+
 void se_retire_copy(void *fresh)
 {
     void *old = L.copy;
+    struct se_copy_retired *r;
 
     L.copy = fresh;
-    se_sid_cache_flush();
-    se_shell_cache_flush();
-    if (g_copy_prev && p_pdb_destroy)
-        ((void (*)(void *))p_pdb_destroy)(g_copy_prev);
-    se_free(g_copy_prev);
-    g_copy_prev = old;
+    __asm__ __volatile__("dmb ishst" ::: "memory");
+    if (!old)
+        return;
+    /* Retire instead of freeing: AVC hooks read the copy without RCU. */
+    r = se_alloc(sizeof(*r));
+    if (!r)
+        return;
+    r->pdb = old;
+    r->next = g_copy_retired;
+    g_copy_retired = r;
+}
+
+void se_copy_free_all(void)
+{
+    struct se_copy_retired *r = g_copy_retired;
+
+    while (r) {
+        struct se_copy_retired *next = r->next;
+
+        if (r->pdb && p_pdb_destroy)
+            ((void (*)(void *))p_pdb_destroy)(r->pdb);
+        se_free(r->pdb);
+        se_free(r);
+        r = next;
+    }
+    g_copy_retired = 0;
+    if (L.copy && p_pdb_destroy)
+        ((void (*)(void *))p_pdb_destroy)(L.copy);
+    se_free(L.copy);
+    L.copy = 0;
 }
 
 se_u32 se_copy_attrs(void *pdb, se_u32 *out, se_u32 cap)
@@ -521,24 +535,13 @@ se_u32 se_copy_attrs(void *pdb, se_u32 *out, se_u32 cap)
     return cnt;
 }
 
-int se_stamp_rules(void *pdb)
+static void se_stamp_outbound_one(void *pdb, se_u32 type)
 {
-    se_u32 comp_type = 0;
-    se_u32 ncls, ntyp, t;
+    se_u32 ncls = se_sym_nprim(pdb, 1u);
+    se_u32 ntyp = se_sym_nprim(pdb, 3u);
     se_u32 attrs[512];
-    se_u32 n, c, i;
+    se_u32 n, c, t, i;
 
-    if (!g_comp_tname || se_type_val_at(pdb, g_comp_tname, &comp_type))
-        comp_type = 0;
-    if (!comp_type && se_type_val_at(pdb, "su", &comp_type))
-        return -1;
-    if (!comp_type)
-        return -1;
-    if (!p_avtab_add)
-        return -1;
-
-    ncls = se_sym_nprim(pdb, 1u);
-    ntyp = se_sym_nprim(pdb, 3u);
     if (ncls > 512u)
         ncls = 512u;
     if (ntyp > 4096u)
@@ -546,16 +549,36 @@ int se_stamp_rules(void *pdb)
 
     n = se_copy_attrs(pdb, attrs, 512u);
     if (n && n < 512u) {
-        /* 对齐 LKM：组件域 -> attribute × 所有 class */
         for (c = 1; c <= ncls; c++)
             for (i = 0; i < n; i++)
-                se_add_allow_at(pdb, comp_type, attrs[i], c, 0xffffffffu);
+                se_add_allow_at(pdb, type, attrs[i], c, 0xffffffffu);
     } else {
-        /* 回退超集：组件域 -> 每个具体 type × 所有 class */
         for (c = 1; c <= ncls; c++)
             for (t = 1; t <= ntyp; t++)
-                se_add_allow_at(pdb, comp_type, t, c, 0xffffffffu);
+                se_add_allow_at(pdb, type, t, c, 0xffffffffu);
     }
+}
+
+int se_stamp_rules(void *pdb)
+{
+    se_u32 comp_type = 0, su_type = 0;
+
+    if (!g_comp_tname || se_type_val_at(pdb, g_comp_tname, &comp_type))
+        comp_type = 0;
+    if (!comp_type && se_type_val_at(pdb, "su", &su_type))
+        return -1;
+    if (!comp_type)
+        comp_type = su_type;
+    if (!comp_type)
+        return -1;
+    if (!p_avtab_add)
+        return -1;
+    if (se_type_val_at(pdb, "su", &su_type))
+        su_type = 0;
+
+    se_stamp_outbound_one(pdb, comp_type);
+    if (su_type && su_type != comp_type)
+        se_stamp_outbound_one(pdb, su_type);
     return 0;
 }
 
@@ -742,14 +765,11 @@ static void se_stamp_all_classes(void *pdb, se_u32 src, se_u32 tgt)
         se_add_allow_at(pdb, src, tgt, c, 0xffffffffu);
 }
 
-static void se_stamp_copy_extras(void *buf, se_u32 comp_type)
+static void se_stamp_inbound_one(void *buf, se_u32 comp_type)
 {
-    /* inbound 半边盖章（特权 oracle 一致性）—— 与决策面 inbound 语义
-     * 等价：按 KSU 原版规则集逐条授予 domain / init / servicemanager /
-     * logd / hwservicemanager / system_server → 组件域，权限位按名字从
-     * 副本 class/common 表解析，解析失败退回常量。文件类刻意不放
-     * （mountinfo 泄露修复语义）。副本私有，非特权零接触。 */
-    if (se_decision_ready()) {
+    /* inbound 半边盖章：domain / init / servicemanager / logd /
+     * hwservicemanager / system_server -> 组件域。 */
+    {
         se_u32 dom = 0, t = 0;
         se_u32 search = (kver >= SE_KVER_510) ? (1u << 28) : (1u << 23);
 
@@ -812,6 +832,16 @@ static void se_stamp_copy_extras(void *buf, se_u32 comp_type)
                          SE_P_GETPGID | SE_P_SIGKILL,
                          "getpgid", "sigkill", 0, 0, 0);
     }
+}
+
+static void se_stamp_copy_extras(void *buf)
+{
+    se_u32 comp_type = g_comp_type ? g_comp_type : L.su_type;
+
+    if (comp_type)
+        se_stamp_inbound_one(buf, comp_type);
+    if (L.su_type && L.su_type != comp_type)
+        se_stamp_inbound_one(buf, L.su_type);
 
     /* permissive 位（对象 = 生态组件域；live 零写入） */
     if (comp_type && L.perm)
@@ -882,39 +912,14 @@ int se_build_copy(void)
      */
     /* 镜像捕获（盖章前——出厂纯净态） */
     se_mirror_capture(buf);
-    /* 动态表基线：live 已判过的 ALLOW 集，同时清空旧副本规则。 */
-    se_dyn_capture_base(buf);
 
     if (L.su_type && p_avtab_add) {
-        se_u32 comp_type = g_comp_type ? g_comp_type : L.su_type;
-        se_u32 ncls = se_sym_nprim(buf, 1u);
-        se_u32 ntyp = se_sym_nprim(buf, 3u);
-        se_u32 attrs[512];
-        se_u32 n, c, t, i;
-
-        if (ncls > 512u)
-            ncls = 512u;
-        if (ntyp > 4096u)
-            ntyp = 4096u;
-
-        n = se_copy_attrs(buf, attrs, 512u);
-        if (n && n < 512u) {
-            /* 对齐 LKM：组件域 → attribute × 所有 class */
-            for (c = 1; c <= ncls; c++)
-                for (i = 0; i < n; i++)
-                    se_add_allow_at(buf, comp_type, attrs[i], c,
-                                    0xffffffffu);
-        } else {
-            /* 回退超集：组件域 → 每个具体 type × 所有 class */
-            for (c = 1; c <= ncls; c++)
-                for (t = 1; t <= ntyp; t++)
-                    se_add_allow_at(buf, comp_type, t, c, 0xffffffffu);
+        if (se_stamp_rules(buf)) {
+            se_free(buf);
+            return -1;
         }
-
-        /* inbound/permissive/cond 尾段抽为共用函数（与
-         * se_absorb_blob 同款，去重）。 */
-        se_stamp_copy_extras(buf, comp_type);
-    }   /* if (L.su_type && p_avtab_add) —— outbound/inbound 盖章作用域闭合 */
+        se_stamp_copy_extras(buf);
+    }
 
     /* 注入完成后才发布指针（对齐 LKM：apply 之后 se_copy = pol），再换代 */
     se_retire_copy(buf);
@@ -930,7 +935,6 @@ int se_absorb_blob(const se_u8 *blob, se_u32 blen)
     se_u8 *buf;
     se_u8 pf[16];
     se_u32 magic = 0, ncls_blob = 0, ncls_live = 0;
-    se_u32 comp_type;
     int rc;
 
     if (!blob || !blen || blen > SE_MAX_BIN || !L.ok || !L.copy ||
@@ -985,18 +989,16 @@ int se_absorb_blob(const se_u8 *blob, se_u32 blen)
 
     /* 镜像捕获（盖章前——出厂+本 blob 规则的累积态） */
     se_mirror_capture(buf);
-    /* 合并本 blob 相对 live 基线新增/变化的 ALLOW 规则，不丢弃旧条目。 */
-    if (se_dyn_merge_blob(buf))
-        pr_info("sehide: /load dyn merge failed\n");
 
-    comp_type = g_comp_type ? g_comp_type : L.su_type;
     if (se_stamp_rules(buf)) {
         se_free(buf);
         goto drop;
     }
-    se_stamp_copy_extras(buf, comp_type);
+    se_stamp_copy_extras(buf);
 
     se_retire_copy(buf);
+    /* Copy changed: drop cached AVC decisions built from the old copy. */
+    se_avc_flush_after_recal();
     pr_info("sehide: /load absorbed into copy (len=%u classes=%u)\n",
             blen, ncls_blob);
     return 0;

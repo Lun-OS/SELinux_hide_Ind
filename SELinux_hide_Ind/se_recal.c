@@ -140,17 +140,9 @@ int se_recalibrate_light(void)
             se_ctx_to_sid(g_comp_ctx, &csid);
         g_comp_sid = csid ? csid : sid;
     }
-    se_shell_recalibrate();
+    pr_info("sehide: recal light — copy decision active, live clean\n");
 
-    if (se_decision_ready()) {
-        se_decision_recalibrate();  /* 白名单随重载刷新 */
-        pr_info("sehide: recal light — decision-plane flip active, live clean\n");
-    } else {
-        pr_info("sehide: recal light — decision-plane OFF, live stays stock\n");
-    }
-
-    /* 副本换代全部交给 se_build_copy：retire-swap、旧副本延迟一代释放，
-     * 这里绝不能先析构旧副本（渲染器无锁读指针，UAF）。 */
+    /* 副本换代全部交给 se_build_copy：retire-swap、旧副本保留至卸载。 */
     rc = se_build_copy();
     if (rc) {
         pr_info("sehide: light bcopy rc=%d\n", rc);
@@ -210,15 +202,8 @@ int se_recalibrate_full(void)
             se_ctx_to_sid(g_comp_ctx, &csid);
         g_comp_sid = csid ? csid : sid;
     }
-    se_shell_recalibrate();
-
-    /* 同 light —— live 恒出厂。 */
-    if (se_decision_ready()) {
-        se_decision_recalibrate();  /* 白名单随重载刷新 */
-        pr_info("sehide: recal full — decision-plane flip active, live clean\n");
-    } else {
-        pr_info("sehide: recal full — decision-plane OFF, live stays stock\n");
-    }
+    /* live 恒出厂。 */
+    pr_info("sehide: recal full — copy decision active, live clean\n");
     se_derive_layout();
 
     rc = se_build_copy();
@@ -384,7 +369,6 @@ static int se_recal_worker_fn(void *arg)
     unsigned int tick = 0;
     int pin_rc;
     unsigned int pin_try = 0;
-    unsigned int status_try = 0;
 
     /* 自身 task_struct 取自 g_recal_task（start 在 wake 前已赋值，
      * 首次循环必然可见）。绑核在 create 期可能撞 CPU7 尚未 online
@@ -416,18 +400,6 @@ static int se_recal_worker_fn(void *arg)
         }
         /* 背景线程只处理显式旗置位/安装事件，不再做周期指纹自检或
          * 组件域轮询，避免后台巡检造成确定性时序噪声。 */
-        /* status freeze 延迟补装：selinuxfs 挂载可能晚于首个 exec
-         * （OP60F9L1 实证 3.7s 内核态读 enforce 失败）；安装本身只做
-         * 文件读 + 数据槽写，进程上下文安全。巡检节拍 ~4.1s，5 次封顶。 */
-        if (status_try < 5u && (tick & 0x1ffu) == 0u && L.ok &&
-            !se_status_ready()) {
-            status_try++;
-            /* -20 = 内核 read 原语不支持 selinuxfs（确定性）——立即停
-             * 止重试，避免每 ~4s 重复打印内核 WARN；open 失败(-2)才是
-             * 挂载时序问题，保留重试。 */
-            if (se_status_install() == -20)
-                status_try = 99u;
-        }
         if (!busy)
             ((void (*)(se_ulong))p_msleep_interruptible)(8);
     }
