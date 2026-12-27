@@ -69,12 +69,17 @@ void *se_sym_search(void *sym, const char *name)
         return (void *)((unsigned long (*)(void *, const char *))p_symtab_search)
             (sym, name);
     if (p_hashtab_search) {
+        void *ht = sym;
         se_u64 tbl = 0;
 
-        if (se_kread(&tbl, sym, 8) || !tbl || (tbl >> 48) != 0xffffull)
-            return 0;
+        /* <=5.7 symtab.table 是 hashtab 指针；5.8+ hashtab 内嵌于偏移 0 */
+        if (L.symtab_stride == 16u || !L.symtab_stride) {
+            if (se_kread(&tbl, sym, 8) || !tbl || (tbl >> 48) != 0xffffull)
+                return 0;
+            ht = (void *)(se_ulong)tbl;
+        }
         return (void *)((unsigned long (*)(void *, const void *))p_hashtab_search)
-            ((void *)(se_ulong)tbl, name);
+            (ht, name);
     }
     return 0;
 }
