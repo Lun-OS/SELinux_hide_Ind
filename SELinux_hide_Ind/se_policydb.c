@@ -634,14 +634,20 @@ static void se_stamp_outbound_one(void *pdb, se_u32 type)
 
 static void se_stamp_domain_attrs(void *pdb, se_u32 type)
 {
+    static const char *const attrs[] = {
+        "domain", "mlstrustedsubject", "netdomain", "bluetoothdomain", 0
+    };
+    se_u32 i;
+
     if (!pdb || !type)
         return;
     /* 对齐 KernelSU apply_kernelsu_rules：
      * domain / mlstrustedsubject / netdomain / bluetoothdomain。 */
-    se_copy_add_attr(pdb, type, "domain");
-    se_copy_add_attr(pdb, type, "mlstrustedsubject");
-    se_copy_add_attr(pdb, type, "netdomain");
-    se_copy_add_attr(pdb, type, "bluetoothdomain");
+    for (i = 0; attrs[i]; i++) {
+        if (se_copy_add_attr(pdb, type, attrs[i]))
+            pr_info("sehide: copy attr %s failed type=%u\n",
+                    attrs[i], type);
+    }
 }
 
 int se_stamp_rules(void *pdb)

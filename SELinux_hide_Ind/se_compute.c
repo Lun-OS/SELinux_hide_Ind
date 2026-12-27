@@ -302,6 +302,25 @@ static inline int eb_get_bit(const struct se_ebmap *e, se_u64 bit)
     return ((int (*)(void *, se_u64))p_get_bit)((void *)e, bit);
 }
 
+/* 副本构造期直接读 ebitmap（不依赖 p_get_bit 已解析） */
+static int se_eb_bit_raw(const struct se_ebmap *e, se_u64 bit)
+{
+    const struct se_eb_node *n = e ? e->node : 0;
+    se_u32 guard = 0;
+
+    while (n && ++guard <= 65536u) {
+        se_u32 off;
+
+        if (bit < n->startbit)
+            break;
+        off = (se_u32)(bit - n->startbit);
+        if (off < SE_EB_SIZE)
+            return (int)((n->maps[off >> 6] >> (off & 63u)) & 1ull);
+        n = n->next;
+    }
+    return 0;
+}
+
 static inline int eb_equal(const struct se_ebmap *e1, const struct se_ebmap *e2)
 {
     return ((int (*)(void *, void *))p_eb_equal)((void *)e1, (void *)e2);
@@ -1424,8 +1443,19 @@ int se_copy_add_attr(void *pdb, se_u32 type, const char *attr_name)
     ncls = se_sym_nprim(copy, 1u);
     ntyp = se_sym_nprim(copy, 3u);
     if (!L.symtab_off || !L.symtab_stride || !L.sym_num ||
-        !ncls || !ntyp || type > ntyp)
+        !ncls || !ntyp || type > ntyp || atv > ntyp)
         return -1;
+    {
+        void *sym = (void *)(copy + L.symtab_off +
+                             3u * L.symtab_stride);
+        void *d = se_sym_search(sym, attr_name);
+        se_u8 db[12];
+
+        if (!d || !se_kptr_ok((se_u64)(se_ulong)d) ||
+            se_safe_read((se_u64)(se_ulong)d, db, 10u) ||
+            db[9] != 1u)
+            return -1;
+    }
     lim = SE_POL_BUF - L.pdb_off;
     if (lim > SE_PDB_BUF)
         lim = SE_PDB_BUF;
@@ -1455,7 +1485,7 @@ int se_copy_add_attr(void *pdb, se_u32 type, const char *attr_name)
             return -1;
         m = (struct se_ebmap *)
             ((void *(*)(void *, se_u32))p_flex_get)(arr, type - 1u);
-        if (!m)
+        if (!m || !se_kptr_ok((se_u64)(se_ulong)m))
             return -1;
     }
 
@@ -1482,7 +1512,9 @@ int se_copy_add_attr(void *pdb, se_u32 type, const char *attr_name)
     }
 
     if (((int (*)(void *, se_ulong, int))p_ebitmap_set)
-            (m, (se_ulong)atv, 1))
+            (m, (se_ulong)(atv - 1u), 1))
+        return -1;
+    if (se_eb_bit_raw(m, atv - 1u) != 1)
         return -1;
 
     for (c = 1u; c <= ncls; c++) {
@@ -1505,7 +1537,7 @@ int se_copy_add_attr(void *pdb, se_u32 type, const char *attr_name)
                 ts = (struct se_type_set *)e->type_names;
                 if (!ts || !se_kptr_ok((se_u64)(se_ulong)ts))
                     continue;
-                if (eb_get_bit(&ts->types, atv - 1u)) {
+                if (se_eb_bit_raw(&ts->types, atv - 1u)) {
                     if (((int (*)(void *, se_ulong, int))p_ebitmap_set)
                             (&e->names, (se_ulong)(type - 1u), 1))
                         return -1;
