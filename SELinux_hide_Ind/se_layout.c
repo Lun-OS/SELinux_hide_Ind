@@ -436,17 +436,17 @@ int se_ctx_type(const char *s, se_u32 *type_out)
 
     /* sid -> type，按符号存在性分派（两符号互斥，与决策面 se_decision.c
      * 同款读法）：
-     *   5.8+    sidtab_search_entry -> {u32 sid; u32 hash; context} type@+16
-     *   5.6~5.7 same entry, no hash  -> {u32 sid; context}          type@+12
+     *   5.6+    sidtab_search_entry -> {u32 sid; [u32 hash;] context}
+     *           context 含指针按 8 对齐，5.6/5.7 的 sid 后补 4 字节，
+     *           context@+8、type@+16 全版本成立
      *   <=5.5   sidtab_search       -> struct context *             type@+8 */
     if (p_sidtab_entry) {
         se_u64 entry = ((se_u64(*)(void *, se_u32))p_sidtab_entry)(L.sidtab, sid);
-        se_u32 type_off = (kver >= SE_KVER_58) ? 16u : 12u;
 
         if (!entry || !se_kptr_ok(entry) ||
-            se_kread(&type, (void *)(se_ulong)(entry + type_off), 4))
+            se_kread(&type, (void *)(se_ulong)(entry + 16u), 4))
             return -3;
-        cptr = entry + (se_u64)(type_off - 8u);      /* struct context 起始 */
+        cptr = entry + 8u;      /* struct context 起始 */
     } else if (p_sidtab_search) {
         cptr = ((se_u64(*)(void *, se_u32))p_sidtab_search)(L.sidtab, sid);
 
