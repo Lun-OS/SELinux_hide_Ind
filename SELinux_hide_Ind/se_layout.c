@@ -572,13 +572,16 @@ int se_probe_avtab(void)
  *   add x0, xN, #imm
  * 这里的 imm 就是 struct 里那个成员的编译期偏移。命中即写回 L.avtab_off。
  */
-int se_off_from_caller(se_ulong caller, se_ulong callee, se_u32 max_bytes)
+int se_find_caller_imm(se_ulong caller, se_ulong callee, se_u32 max_bytes,
+                       se_u32 *out)
 {
     se_u8 buf[256];
     se_u32 base, n;
     se_ulong bl_at = 0;
     int found = 0;
 
+    if (!out)
+        return -1;
     for (base = 0; base < max_bytes && !found; base += sizeof(buf)) {
         if (se_kread(buf, (se_u8 *)caller + base, sizeof(buf)))
             break;
@@ -621,10 +624,20 @@ int se_off_from_caller(se_ulong caller, se_ulong callee, se_u32 max_bytes)
             imm12 <<= 12;
         if (imm12 < 16u || imm12 > 8192u)
             continue;
-        L.avtab_off = imm12;
+        *out = imm12;
         return 0;
     }
     return -3;
+}
+
+int se_off_from_caller(se_ulong caller, se_ulong callee, se_u32 max_bytes)
+{
+    se_u32 imm = 0;
+    int rc = se_find_caller_imm(caller, callee, max_bytes, &imm);
+
+    if (!rc)
+        L.avtab_off = imm;
+    return rc;
 }
 
 int se_te_avtab_from_code(void)

@@ -31,6 +31,8 @@ typedef int se_s32;
 typedef long long se_s64;
 
 #define SE_PDB_BUF  2048u          /* 覆盖 4.19(488B) ~ 6.18(608B)，留余量 */
+#define SE_POL_BUF  1024u          /* 影子策略容器（policydb + map 等） */
+#define SE_STATE_BUF 512u          /* 临时 selinux_state 拷贝 */
 #define SE_MAX_BIN  (64u << 20)
 #define SE_MAGIC    0xf97cff8cu
 #define SE_CTX_BUF  256u           /* struct context 前缀够用，留足余量 */
@@ -88,6 +90,7 @@ typedef long long se_s64;
  * 因去 state 分段，但包装层形状不变）。单一产物覆盖全部版本。
  * ------------------------------------------------------------------ */
 #define SE_KVER_51    VERSION(5, 1, 0)
+#define SE_KVER_57    VERSION(5, 7, 0)
 #define SE_KVER_510   VERSION(5, 10, 0)
 #define SE_KVER_512   VERSION(5, 12, 0)
 #define SE_KVER_58    VERSION(5, 8, 0)
@@ -188,6 +191,15 @@ struct se_rule {
     const char *p0, *p1, *p2, *p3, *p4;   /* p0 == 0 表示该类全部权限 */
 };
 
+/* struct av_decision 前缀（4.19~6.18 恒为 5 个 u32） */
+struct se_avd {
+    se_u32 allowed;
+    se_u32 auditallow;
+    se_u32 auditdeny;
+    se_u32 seqno;
+    se_u32 flags;
+};
+
 /* 标定结果（原单文件 L365-392 匿名 struct，命名以供跨文件共享） */
 struct se_calib {
     int ok;
@@ -201,6 +213,8 @@ struct se_calib {
     void *container;
     void *sidtab;
     void *copy;           /* 自建副本的 policydb */
+    void *copy_pol;       /* 副本所在影子策略容器（policydb 位于 +pdb_off） */
+    int copy_pol_ok;      /* 影子容器已从 live 策略头拷贝成功 */
     void *pdb;
     se_u32 su_type;
     se_u32 probe_hits;
@@ -274,12 +288,25 @@ extern unsigned long p_secctx_to_sid;
 extern unsigned long p_selinux_state;
 extern unsigned long p_avtab_search;
 extern unsigned long p_avtab_node_search;
+extern unsigned long p_avtab_node_next;
 extern unsigned long p_avtab_add;
 extern unsigned long p_avtab_read;
 extern unsigned long p_symtab_search;
 extern unsigned long p_hashtab_search;
 extern unsigned long p_get_perms;
 extern unsigned long p_kfree;
+extern unsigned long p_cond_compute_av;
+extern unsigned long p_cond_compute_xperms;
+extern unsigned long p_xperms_drivers;
+extern unsigned long p_xperms_decision;
+extern unsigned long p_sec_xperms_decision;
+extern unsigned long p_eb_equal;      /* ebitmap_cmp / ebitmap_equal */
+extern unsigned long p_eb_contains;   /* ebitmap_contains */
+extern unsigned long p_hashtab_map;
+extern unsigned long p_audit_start;
+extern unsigned long p_audit_format;
+extern unsigned long p_audit_end;
+extern unsigned long p_ratelimit;
 extern unsigned long p_avc_reset;
 extern unsigned long p_avc_struct;
 extern unsigned long p_avc_seqno;
@@ -328,6 +355,36 @@ int se_avc_ready(void);
 int se_perm_tab_build(void);
 int se_perm_tab_ready(void);
 void se_copy_free_all(void);
+/* se_compute.c：原生 MAC 判定复刻（只读副本 policydb） */
+struct se_selinux_mapping {
+    se_u16 value;
+    se_u16 pad;
+    se_u32 num_perms;
+    se_u32 perms[32];
+};
+
+struct se_selinux_map {
+    struct se_selinux_mapping *mapping;
+    se_u16 size;
+    se_u16 pad;
+};
+
+extern struct se_selinux_map g_se_map;
+
+int se_compute_derive(void);
+void se_compute_note_swap(void *pdb);
+int se_compute_ready(void);
+int se_compute_av_copy(void *pdb, void *sctx, void *tctx, se_u32 tclass,
+                       struct se_avd *avd, void *xperms);
+int se_compute_av_native(se_u32 ssid, se_u32 tsid, se_u16 orig_tclass,
+                         struct se_avd *avd, void *xperms, se_u32 seqno,
+                         se_u32 *st_out, se_u32 *tt_out, int *su_out,
+                         int *tu_out);
+int se_compute_xperms_native(se_u32 ssid, se_u32 tsid, se_u16 orig_tclass,
+                             se_u8 driver, int has_base, se_u8 base_perm,
+                             void *xpermd);
+int se_copy_resolve_sid(void *copy, se_u32 sid, void **ctx_out,
+                        void *scratch, se_u32 *type_out, int *unint);
 /* 写劫持与内核文件读取 */
 extern unsigned long p_sel_write_load;
 extern unsigned long p_copy_from_user;
@@ -390,6 +447,8 @@ int se_ctx_type(const char *s, se_u32 *type_out);
 void *se_avnode_probe(void *h, const void *key);
 int se_probe_avtab(void);
 int se_off_from_caller(se_ulong caller, se_ulong callee, se_u32 max_bytes);
+int se_find_caller_imm(se_ulong caller, se_ulong callee, se_u32 max_bytes,
+                       se_u32 *out);
 int se_te_avtab_from_code(void);
 int se_scan_avtab(const se_u8 *copy);
 int se_symtab_from_avtab(const se_u8 *copy);
@@ -412,12 +471,15 @@ int se_class_val_at(void *pdb, const char *name, se_u32 *out);
 void se_free_perms(char **perms, se_u32 n);
 int se_perm_mask(const char *cls, const struct se_rule *r, se_u32 *out);
 int se_perm_mask_name(void *pdb, const char *cls, const char *perm, se_u32 *out);
+int se_class_perm_mask_at(void *pdb, const char *cls, const char *p0,
+                          const char *p1, se_u32 *out);
 int se_add_allow_at(void *pdb, se_u32 src, se_u32 tgt, se_u32 cls, se_u32 bits);
 int se_clear_allow_at(void *pdb, se_u32 src, se_u32 tgt, se_u32 cls, se_u32 bits);
 
 /* ---------------- se_policydb.c / se_avc.c 副本生命周期 ---------------- */
 se_u32 se_sym_nprim(const se_u8 *pdb, se_u32 idx);
-void se_retire_copy(void *fresh);
+void se_retire_copy(void *fresh, void *fresh_base);
+int se_native_state_make(void *pol_base, se_u8 *out);
 se_u32 se_copy_attrs(void *pdb, se_u32 *out, se_u32 cap);
 int se_build_copy(void);
 int se_stamp_rules(void *pdb);

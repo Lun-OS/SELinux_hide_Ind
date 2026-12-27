@@ -2,14 +2,6 @@
 /* se_avc: AVC decision from the copy policy and virtual file types. */
 #include "sehide.h"
 
-struct se_avd {
-    se_u32 allowed;
-    se_u32 auditallow;
-    se_u32 auditdeny;
-    se_u32 seqno;
-    se_u32 flags;
-};
-
 struct se_xperms {
     se_u16 len;
 };
@@ -27,13 +19,18 @@ struct se_xperms {
 static se_u16 g_cls_pol[SE_CLS_MAX];
 static se_u32 g_perm_bit[SE_CLS_MAX][SE_PERM_MAX];
 static se_u32 g_nperm_tab[SE_CLS_MAX];
+static se_u8 g_cls_ok[SE_CLS_MAX];
+static struct se_selinux_mapping g_map_ent[SE_CLS_MAX];
+struct se_selinux_map g_se_map = { 0, 0, 0 };
 static int g_tab_ready;
 static unsigned long g_scm_addr;
 
 static int g_avc_installed;
 static int g_setsec_installed;
+static int g_xperms_installed;
 static void *g_orig_compute_av;
 static void *g_orig_setsecurity;
+static void *g_orig_xperms_decision;
 
 int se_perm_tab_ready(void)
 {
@@ -114,11 +111,13 @@ int se_perm_tab_build(void)
     memset(g_cls_pol, 0, sizeof(g_cls_pol));
     memset(g_perm_bit, 0, sizeof(g_perm_bit));
     memset(g_nperm_tab, 0, sizeof(g_nperm_tab));
+    memset(g_cls_ok, 0, sizeof(g_cls_ok));
+    memset(g_map_ent, 0, sizeof(g_map_ent));
 
     for (tclass = 1; tclass < SE_CLS_MAX; tclass++) {
         se_u64 name_ptr = 0;
         char name[48];
-        se_u32 cn = 0, i;
+        se_u32 cn = 0, i, j;
         unsigned long cls_pol;
 
         if (se_kread(&name_ptr, (void *)(g_scm_addr +
@@ -132,8 +131,8 @@ int se_perm_tab_build(void)
             break;
         while (cn < sizeof(name) - 1u && name[cn])
             cn++;
-        if (!cn)
-            break;
+        if (!cn)                    /* 空串类：合法占位，num_perms=0 */
+            continue;
 
         cls_pol = ((se_u16 (*)(void *, const char *))p_str2cls)(L.copy, name);
         if (!cls_pol)
@@ -167,6 +166,28 @@ int se_perm_tab_build(void)
                     (L.copy, (se_u16)cls_pol, pname);
         }
         g_nperm_tab[tclass] = i;
+        if (i > 0) {
+            g_cls_ok[tclass] = 1;
+            for (j = 0; j < i && j < SE_PERM_MAX; j++) {
+                if (!g_perm_bit[tclass][j]) {
+                    g_cls_ok[tclass] = 0;
+                    break;
+                }
+            }
+        }
+    }
+    /* 与 selinux_set_mapping 一致：mapping[tclass] 对应 classmap[tclass-1]，
+     * map.size = classmap 条目数 + 1；term 退出时 tclass 即 size。 */
+    g_se_map.size = (se_u16)tclass;
+    g_se_map.mapping = g_map_ent;
+    for (tclass = 1; tclass < SE_CLS_MAX &&
+         tclass < (se_u32)g_se_map.size; tclass++) {
+        se_u32 j;
+
+        g_map_ent[tclass].value = g_cls_pol[tclass];
+        g_map_ent[tclass].num_perms = g_nperm_tab[tclass];
+        for (j = 0; j < g_nperm_tab[tclass] && j < 32u; j++)
+            g_map_ent[tclass].perms[j] = g_perm_bit[tclass][j];
     }
 
     if (ncls_ok < 32u) {
@@ -202,7 +223,7 @@ static int se_resolve_sid(void *copy, se_u32 sid, void **ctx_out,
         se_u64 entry = ((se_u64 (*)(void *, se_u32))p_sidtab_entry_force)
             (L.sidtab, sid);
 
-        if (!entry || !se_kptr_ok(entry))
+        if (!entry)
             return -1;
         /*
          * arm64: struct context contains pointers (alignment 8), so in
@@ -215,15 +236,15 @@ static int se_resolve_sid(void *copy, se_u32 sid, void **ctx_out,
     } else if (p_sidtab_search_force) {
         ctxp = ((se_u64 (*)(void *, se_u32))p_sidtab_search_force)
             (L.sidtab, sid);
-        if (!ctxp || !se_kptr_ok(ctxp))
+        if (!ctxp)
             return -1;
     } else {
         return -1;
     }
 
     raw = (se_u8 *)(se_ulong)ctxp;
-    t = se_rd32(raw + 8);
-    len = se_rd32(raw + 12);
+    t = *(const volatile se_u32 *)(raw + 8);
+    len = *(const volatile se_u32 *)(raw + 12);
     if (!len) {
         if (!t)
             return -1;
@@ -242,13 +263,19 @@ static int se_resolve_sid(void *copy, se_u32 sid, void **ctx_out,
     pbuf[sizeof(pbuf) - 1u] = 0;
     if (se_parse_ctx_at(copy, pbuf, ctx))
         return -1;
-    t = se_rd32(ctx + 8);
+    t = *(const volatile se_u32 *)(ctx + 8);
     if (!t)
         return -1;
     *ctx_out = ctx;
     *type_out = t;
     *unint = 1;
     return 0;
+}
+
+int se_copy_resolve_sid(void *copy, se_u32 sid, void **ctx_out,
+                        void *scratch, se_u32 *type_out, int *unint)
+{
+    return se_resolve_sid(copy, sid, ctx_out, scratch, type_out, unint);
 }
 
 static int se_hidden_pair(se_u32 st, int su, se_u32 tt, int tu)
@@ -266,7 +293,8 @@ static void se_apply_audit_mask(se_u32 ssid, se_u32 tsid,
                                 struct se_avd *avd)
 {
     void *sctx = 0, *tctx = 0;
-    se_u8 sscratch[SE_CTX_BUF], tscratch[SE_CTX_BUF];
+    se_u8 sscratch[SE_CTX_BUF] __attribute__((aligned(8)));
+    se_u8 tscratch[SE_CTX_BUF] __attribute__((aligned(8)));
     se_u32 st = 0, tt = 0;
     int su = 0, tu = 0;
 
@@ -300,35 +328,27 @@ static se_u32 se_live_seqno(void)
     return 0xffffffffu;
 }
 
-static int se_copy_av(se_u32 ssid, se_u32 tsid, se_u16 orig_tclass,
-                      struct se_avd *avd, struct se_xperms *xp)
+static void se_call_backup_av(void *state, se_u32 ssid, se_u32 tsid,
+                              se_u16 tclass, struct se_avd *avd,
+                              struct se_xperms *xp);
+
+/*
+ * 旧路径兜底：自算未就绪时，沿用内核 context_struct_compute_av 在副本上
+ * 计算（仅降级用；正常路径不经过此处）。
+ */
+static int se_copy_av_legacy(void *copy, void *sctx, void *tctx,
+                             se_u16 orig_tclass, se_u32 st, int su,
+                             se_u32 tt, int tu, struct se_avd *avd,
+                             struct se_xperms *xp)
 {
-    void *copy;
-    void *sctx = 0, *tctx = 0;
-    se_u8 sscratch[SE_CTX_BUF], tscratch[SE_CTX_BUF];
-    se_u32 st = 0, tt = 0, i;
-    int su = 0, tu = 0;
     struct se_avd pavd;
     se_u32 allowed = 0, auditallow = 0, auditdeny = 0;
-    se_u32 nperm;
+    se_u32 nperm, i;
 
-    if (!L.ok || !g_tab_ready || !avd)
-        return 0;
-    __asm__ __volatile__("dmb ishld" ::: "memory");
-    copy = L.copy;
-    if (!copy)
-        return 0;
-    if (!orig_tclass || orig_tclass >= SE_CLS_MAX || !g_cls_pol[orig_tclass])
+    if (!g_tab_ready || !g_cls_ok[orig_tclass] || !p_compute_av)
         return 0;
     nperm = g_nperm_tab[orig_tclass];
     if (!nperm)
-        return 0;
-    for (i = 0; i < nperm && i < SE_PERM_MAX; i++) {
-        if (!g_perm_bit[orig_tclass][i])
-            return 0;
-    }
-    if (se_resolve_sid(copy, ssid, &sctx, sscratch, &st, &su) ||
-        se_resolve_sid(copy, tsid, &tctx, tscratch, &tt, &tu))
         return 0;
 
     memset(avd, 0, sizeof(*avd));
@@ -341,18 +361,12 @@ static int se_copy_av(se_u32 ssid, se_u32 tsid, se_u16 orig_tclass,
         if (((int (*)(void *, se_ulong))p_get_bit)
                 ((se_u8 *)copy + L.perm, st))
             avd->flags |= SE_AVD_PERMISSIVE;
-        /*
-         * 6.17+ neveraudit types: policydb.neveraudit_map sits directly
-         * after permissive_map (sizeof(struct ebitmap) == 16 on arm64), so
-         * its copy offset is L.perm + 16. Mirrors native security_compute_av.
-         */
         if (kver >= SE_KVER_617 &&
             ((int (*)(void *, se_ulong))p_get_bit)
                 ((se_u8 *)copy + L.perm + 16u, st))
             avd->flags |= SE_AVD_NEVERAUDIT;
     }
     if (avd->flags == (SE_AVD_PERMISSIVE | SE_AVD_NEVERAUDIT)) {
-        /* native 6.17+: permissive && neveraudit -> allow all, no audit */
         avd->allowed = 0xffffffffu;
         avd->auditallow = 0;
         avd->auditdeny = 0;
@@ -379,13 +393,79 @@ static int se_copy_av(se_u32 ssid, se_u32 tsid, se_u16 orig_tclass,
     avd->allowed = allowed;
     avd->auditallow = auditallow;
     avd->auditdeny = auditdeny;
-
-    if ((avd->flags & SE_AVD_NEVERAUDIT) ||
-        se_hidden_pair(st, su, tt, tu)) {
+    if ((avd->flags & SE_AVD_NEVERAUDIT) || se_hidden_pair(st, su, tt, tu)) {
         avd->auditallow = 0;
         avd->auditdeny = 0;
     }
     return 1;
+}
+
+static int se_copy_av(se_u32 ssid, se_u32 tsid, se_u16 orig_tclass,
+                      struct se_avd *avd, struct se_xperms *xp)
+{
+    void *copy;
+    se_u32 st = 0, tt = 0;
+    int su = 0, tu = 0;
+
+    if (!L.ok || !avd)
+        return 0;
+    __asm__ __volatile__("dmb ishld" ::: "memory");
+    copy = L.copy;
+    if (!copy)
+        return 0;
+
+    /*
+     * 主路径：原生 security_compute_av 逻辑复刻，只把策略来源换成副本。
+     */
+    if (se_compute_ready() && g_tab_ready && g_se_map.mapping) {
+        if (se_compute_av_native(ssid, tsid, orig_tclass, avd, xp,
+                                 se_live_seqno(), &st, &tt, &su, &tu)) {
+            if ((avd->flags & SE_AVD_NEVERAUDIT) ||
+                se_hidden_pair(st, su, tt, tu)) {
+                avd->auditallow = 0;
+                avd->auditdeny = 0;
+            }
+            return 1;
+        }
+    }
+
+    /* 降级路径：保持既有兜底（自算未就绪/失败） */
+    if (!orig_tclass || orig_tclass >= SE_CLS_MAX)
+        return 0;
+    {
+        void *sctx = 0, *tctx = 0;
+        se_u8 sscratch[SE_CTX_BUF] __attribute__((aligned(8)));
+        se_u8 tscratch[SE_CTX_BUF] __attribute__((aligned(8)));
+
+        if (se_resolve_sid(copy, ssid, &sctx, sscratch, &st, &su) ||
+            se_resolve_sid(copy, tsid, &tctx, tscratch, &tt, &tu))
+            return 0;
+
+        if (kver >= SE_KVER_510 && kver < SE_KVER_64 && !su && !tu &&
+            L.pdb_off) {
+            se_u8 stbuf[SE_STATE_BUF] __attribute__((aligned(8)));
+            void *pbase = (void *)((se_u8 *)copy - L.pdb_off);
+
+            if (!se_native_state_make(pbase, stbuf)) {
+                memset(avd, 0, sizeof(*avd));
+                avd->auditdeny = 0xffffffffu;
+                avd->seqno = se_live_seqno();
+                avd->flags = 0;
+                if (xp)
+                    xp->len = 0;
+                se_call_backup_av(stbuf, ssid, tsid, orig_tclass, avd, xp);
+                avd->seqno = se_live_seqno();
+                if ((avd->flags & SE_AVD_NEVERAUDIT) ||
+                    se_hidden_pair(st, su, tt, tu)) {
+                    avd->auditallow = 0;
+                    avd->auditdeny = 0;
+                }
+                return 1;
+            }
+        }
+        return se_copy_av_legacy(copy, sctx, tctx, orig_tclass, st, su, tt,
+                                 tu, avd, xp);
+    }
 }
 
 static void se_call_backup_av(void *state, se_u32 ssid, se_u32 tsid,
@@ -438,6 +518,87 @@ static void se_compute_av_replace(void *a0, void *a1, void *a2, void *a3,
         se_call_backup_av(state, ssid, tsid, tclass, avd, xp);
         se_apply_audit_mask(ssid, tsid, avd);
     }
+    if (rcu_locked)
+        ((void (*)(void))p_rcu_read_unlock)();
+}
+
+static void se_call_backup_xd(void *a0, void *a1, void *a2, void *a3,
+                              void *a4, void *a5)
+{
+    void *fn = g_orig_xperms_decision;
+
+    if (!fn)
+        return;
+    if (kver >= SE_KVER_613) {
+        ((void (*)(se_u32, se_u32, se_u16, se_u8, se_u8, void *))fn)
+            ((se_u32)(se_ulong)a0, (se_u32)(se_ulong)a1,
+             (se_u16)(se_ulong)a2, (se_u8)(se_ulong)a3,
+             (se_u8)(se_ulong)a4, a5);
+    } else if (kver >= SE_KVER_64) {
+        ((void (*)(se_u32, se_u32, se_u16, se_u8, void *))fn)
+            ((se_u32)(se_ulong)a0, (se_u32)(se_ulong)a1,
+             (se_u16)(se_ulong)a2, (se_u8)(se_ulong)a3, a4);
+    } else {
+        ((void (*)(void *, se_u32, se_u32, se_u16, se_u8, void *))fn)
+            (a0, (se_u32)(se_ulong)a1, (se_u32)(se_ulong)a2,
+             (se_u16)(se_ulong)a3, (se_u8)(se_ulong)a4, a5);
+    }
+}
+
+static int se_copy_xperms(se_u32 ssid, se_u32 tsid, se_u16 orig_tclass,
+                          se_u8 driver, void *xpermd, int has_base,
+                          se_u8 base_perm)
+{
+    if (!L.ok || !xpermd)
+        return 0;
+    __asm__ __volatile__("dmb ishld" ::: "memory");
+    if (!L.copy || !se_compute_ready() || !g_tab_ready || !g_se_map.mapping)
+        return 0;
+    return se_compute_xperms_native(ssid, tsid, orig_tclass, driver, has_base,
+                                    base_perm, xpermd);
+}
+
+static void se_xperms_decision_replace(void *a0, void *a1, void *a2, void *a3,
+                                       void *a4, void *a5)
+{
+    se_u32 ssid = 0, tsid = 0;
+    se_u16 tclass = 0;
+    se_u8 driver = 0, base = 0;
+    void *xpermd = 0;
+    int has_base = 0;
+    int rcu_locked = 0;
+    int done = 0;
+
+    if (!g_orig_xperms_decision)
+        return;
+    if (kver >= SE_KVER_64) {
+        ssid = (se_u32)(se_ulong)a0;
+        tsid = (se_u32)(se_ulong)a1;
+        tclass = (se_u16)(se_ulong)a2;
+        driver = (se_u8)(se_ulong)a3;
+        if (kver >= SE_KVER_613) {
+            base = (se_u8)(se_ulong)a4;
+            xpermd = a5;
+            has_base = 1;
+        } else {
+            xpermd = a4;
+        }
+    } else {
+        ssid = (se_u32)(se_ulong)a1;
+        tsid = (se_u32)(se_ulong)a2;
+        tclass = (se_u16)(se_ulong)a3;
+        driver = (se_u8)(se_ulong)a4;
+        xpermd = a5;
+    }
+
+    if (p_rcu_read_lock && p_rcu_read_unlock) {
+        ((void (*)(void))p_rcu_read_lock)();
+        rcu_locked = 1;
+    }
+    if (se_copy_xperms(ssid, tsid, tclass, driver, xpermd, has_base, base))
+        done = 1;
+    if (!done)
+        se_call_backup_xd(a0, a1, a2, a3, a4, a5);
     if (rcu_locked)
         ((void (*)(void))p_rcu_read_unlock)();
 }
@@ -665,14 +826,32 @@ int se_avc_install(void)
                 p_sel_inode_setsecurity, g_vtype_off_ok);
     }
 
+    if (p_sec_xperms_decision && p_kp_hook) {
+        g_orig_xperms_decision = 0;
+        rc = ((int (*)(void *, void *, void **))p_kp_hook)
+            ((void *)(se_ulong)p_sec_xperms_decision,
+             (void *)se_xperms_decision_replace, &g_orig_xperms_decision);
+        if (!rc && g_orig_xperms_decision)
+            g_xperms_installed = 1;
+        else
+            pr_info("sehide: avc xperms hook failed rc=%d\n", rc);
+    } else {
+        pr_info("sehide: avc xperms hook skipped (sym=%016lx)\n",
+                p_sec_xperms_decision);
+    }
+
     se_avc_flush_after_recal();
-    pr_info("sehide: avc hook on compute=%016lx setsec=%d\n",
-            p_security_compute_av, g_setsec_installed);
+    pr_info("sehide: avc hook on compute=%016lx setsec=%d xperms=%d\n",
+            p_security_compute_av, g_setsec_installed, g_xperms_installed);
     return 0;
 }
 
 void se_avc_uninstall(void)
 {
+    if (g_xperms_installed && p_kp_unhook && p_sec_xperms_decision) {
+        ((void (*)(void *))p_kp_unhook)((void *)(se_ulong)p_sec_xperms_decision);
+        g_xperms_installed = 0;
+    }
     if (g_setsec_installed && p_kp_unhook && p_sel_inode_setsecurity) {
         ((void (*)(void *))p_kp_unhook)((void *)(se_ulong)p_sel_inode_setsecurity);
         g_setsec_installed = 0;

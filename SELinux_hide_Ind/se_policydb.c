@@ -256,6 +256,21 @@ static int se_perm_mask_shared(const char *cls, const char **want, se_u32 nwant,
     return 0;
 }
 
+static int se_perm_mask_copy(void *pdb, const char *cls, const char **names,
+                             se_u32 n, se_u32 *out);
+
+int se_class_perm_mask_at(void *pdb, const char *cls, const char *p0,
+                          const char *p1, se_u32 *out)
+{
+    const char *names[2];
+
+    if (!pdb || !cls || !p0 || !p1 || !out)
+        return -1;
+    names[0] = p0;
+    names[1] = p1;
+    return se_perm_mask_copy(pdb, cls, names, 2u, out);
+}
+
 int se_perm_mask_name(void *pdb, const char *cls, const char *perm, se_u32 *out)
 {
     (void)pdb;
@@ -443,15 +458,70 @@ static void se_mirror_capture(void *pdb)
 struct se_copy_retired {
     struct se_copy_retired *next;
     void *pdb;
+    void *base;
 };
 
 static struct se_copy_retired *g_copy_retired;
 
-void se_retire_copy(void *fresh)
+static se_u8 g_state_tpl[SE_STATE_BUF];
+static int g_state_tpl_ok;
+
+static void se_state_tpl_prepare(void)
+{
+    if (g_state_tpl_ok)
+        return;
+    if (!p_selinux_state || !L.slot || L.slot >= (SE_STATE_BUF / 8u))
+        return;
+    memset(g_state_tpl, 0, sizeof(g_state_tpl));
+    if (se_kread(g_state_tpl, (void *)(se_ulong)p_selinux_state,
+                 sizeof(g_state_tpl)))
+        return;
+    g_state_tpl_ok = 1;
+}
+
+/* 构造临时 state：拷 live state，只把 policy 槽指向影子策略容器。 */
+int se_native_state_make(void *pol_base, se_u8 *out)
+{
+    if (!g_state_tpl_ok || !pol_base || !out || !L.slot ||
+        L.slot >= (SE_STATE_BUF / 8u))
+        return -1;
+    if (!L.copy_pol_ok || L.copy_pol != pol_base)
+        return -1;
+    memcpy(out, g_state_tpl, sizeof(g_state_tpl));
+    *(se_u64 *)(out + (se_ulong)L.slot * 8u) = (se_u64)(se_ulong)pol_base;
+    return 0;
+}
+
+/*
+ * 影子策略容器：从 live selinux_policy 拷一份头（sidtab/map/latest_granting），
+ * policydb 留在 +pdb_off 由 p_pdb_read 原地重建。失败返回 0，pdb_out 置 0。
+ */
+static void *se_pol_alloc(se_u8 **pdb_out, int *hdr_ok)
+{
+    se_u8 *pol;
+
+    *pdb_out = 0;
+    *hdr_ok = 0;
+    if (!L.pdb_off || L.pdb_off + 768u > SE_POL_BUF)
+        return 0;
+    pol = se_alloc(SE_POL_BUF);
+    if (!pol)
+        return 0;
+    memset(pol, 0, SE_POL_BUF);
+    if (L.container &&
+        !se_kread(pol, (void *)(se_ulong)L.container, SE_POL_BUF))
+        *hdr_ok = 1;
+    *pdb_out = pol + L.pdb_off;
+    return pol;
+}
+
+void se_retire_copy(void *fresh, void *fresh_base)
 {
     void *old = L.copy;
+    void *old_base = L.copy_pol;
     struct se_copy_retired *r;
 
+    L.copy_pol = fresh_base;
     L.copy = fresh;
     __asm__ __volatile__("dmb ishst" ::: "memory");
     if (!old)
@@ -461,6 +531,7 @@ void se_retire_copy(void *fresh)
     if (!r)
         return;
     r->pdb = old;
+    r->base = old_base;
     r->next = g_copy_retired;
     g_copy_retired = r;
 }
@@ -474,15 +545,16 @@ void se_copy_free_all(void)
 
         if (r->pdb && p_pdb_destroy)
             ((void (*)(void *))p_pdb_destroy)(r->pdb);
-        se_free(r->pdb);
+        se_free(r->base);
         se_free(r);
         r = next;
     }
     g_copy_retired = 0;
     if (L.copy && p_pdb_destroy)
         ((void (*)(void *))p_pdb_destroy)(L.copy);
-    se_free(L.copy);
+    se_free(L.copy_pol);
     L.copy = 0;
+    L.copy_pol = 0;
 }
 
 se_u32 se_copy_attrs(void *pdb, se_u32 *out, se_u32 cap)
@@ -490,7 +562,7 @@ se_u32 se_copy_attrs(void *pdb, se_u32 *out, se_u32 cap)
     se_u64 sym = (se_u64)(se_ulong)pdb + L.symtab_off + 3u * L.symtab_stride;
     se_u64 tbl = 0, ht = 0, node = 0, datum = 0, next = 0;
     se_u32 size = 0, i, cnt = 0, guard;
-    se_u8 td[8];
+    se_u8 td[12];
 
     if (!L.symtab_stride)
         return 0;
@@ -518,11 +590,12 @@ se_u32 se_copy_attrs(void *pdb, se_u32 *out, se_u32 cap)
         while (node && se_kptr_ok(node) && ++guard < 64u) {
             if (se_kread(&datum, (se_u8 *)(se_ulong)node + 8u, 8) ||
                 !se_kptr_ok(datum) ||
-                se_kread(td, (void *)(se_ulong)datum, 8))
+                se_kread(td, (void *)(se_ulong)datum, sizeof(td)))
                 return 0;
-            if (td[4] > 1u || td[5] > 1u)
-                return 0;           /* 不是 {u32,u32,u8,u8} 的形状，布局假设破了 */
-            if (td[5] == 1u && cnt < cap)
+            /* type_datum 在 4.19~6.18 恒为 value@0,bounds@4,primary@8,attribute@9 */
+            if (td[8] > 1u || td[9] > 1u)
+                return 0;           /* 不是预期布局，放弃属性枚举 */
+            if (td[9] == 1u && cnt < cap)
                 out[cnt++] = se_rd32(td);   /* value，policydb_read 按序赋值必非 0 */
 
             if (se_kread(&next, (se_u8 *)(se_ulong)node + 16u, 8))
@@ -866,23 +939,24 @@ static void se_stamp_copy_extras(void *buf)
  */
 int se_build_copy(void)
 {
-    void *b = 0, *buf = 0;
+    void *b = 0, *pol = 0;
+    se_u8 *buf = 0;
     se_ulong blen = 0;
     se_u8 pf[16];
-    int rc;
+    int rc, hdr_ok = 0;
 
+    se_state_tpl_prepare();
     rc = se_read_policy(&b, &blen);
     if (rc) {
         pr_info("sehide: bcopy rp rc=%d\n", rc);
         return rc;
     }
 
-    buf = se_alloc(SE_PDB_BUF);
-    if (!buf) {
+    pol = se_pol_alloc(&buf, &hdr_ok);
+    if (!pol) {
         se_free(b);
         return -1;
     }
-    memset(buf, 0, SE_PDB_BUF);
     se_wr64(pf, (se_u64)(se_ulong)b);
     se_wr64(pf + 8, (se_u32)blen);
     rc = ((int (*)(void *, void *))p_pdb_read)(buf, pf);
@@ -894,7 +968,7 @@ int se_build_copy(void)
             bc_diag++;
             pr_info("sehide: bcopy pr rc=%d len=%u\n", rc, (se_u32)blen);
         }
-        se_free(buf);
+        se_free(pol);
         return rc;
     }
 
@@ -915,27 +989,30 @@ int se_build_copy(void)
 
     if (L.su_type && p_avtab_add) {
         if (se_stamp_rules(buf)) {
-            se_free(buf);
+            se_free(pol);
             return -1;
         }
         se_stamp_copy_extras(buf);
     }
 
     /* 注入完成后才发布指针（对齐 LKM：apply 之后 se_copy = pol），再换代 */
-    se_retire_copy(buf);
+    L.copy_pol_ok = hdr_ok;
+    se_retire_copy(buf, pol);
 
     /* 副本换代后重建决策面翻译表（读新 L.copy 的 symtab——
      * install/recal 全走本函数；blob 吸收换代不改类定义，无需重建）。 */
     se_perm_tab_build();
+    /* 自算决策面的布局标定（与副本同源，幂等） */
+    se_compute_derive();
     return 0;
 }
 
 int se_absorb_blob(const se_u8 *blob, se_u32 blen)
 {
-    se_u8 *buf;
+    se_u8 *pol = 0, *buf = 0;
     se_u8 pf[16];
     se_u32 magic = 0, ncls_blob = 0, ncls_live = 0;
-    int rc;
+    int rc, hdr_ok = 0;
 
     if (!blob || !blen || blen > SE_MAX_BIN || !L.ok || !L.copy ||
         !p_pdb_read)
@@ -948,10 +1025,9 @@ int se_absorb_blob(const se_u8 *blob, se_u32 blen)
                                  * 文本/未知格式：非本引擎处理面，丢弃 */
         goto drop;
 
-    buf = se_alloc(SE_PDB_BUF);
-    if (!buf)
+    pol = se_pol_alloc(&buf, &hdr_ok);
+    if (!pol)
         goto drop;
-    memset(buf, 0, SE_PDB_BUF);
     se_wr64(pf, (se_u64)(se_ulong)blob);
     se_wr64(pf + 8, blen);
     rc = ((int (*)(void *, void *))p_pdb_read)(buf, pf);
@@ -962,7 +1038,7 @@ int se_absorb_blob(const se_u8 *blob, se_u32 blen)
             ab_diag++;
             pr_info("sehide: absorb pdb_read rc=%d len=%u\n", rc, blen);
         }
-        se_free(buf);
+        se_free(pol);
         goto drop;
     }
 
@@ -973,7 +1049,7 @@ int se_absorb_blob(const se_u8 *blob, se_u32 blen)
     if (!ncls_blob || ncls_blob != ncls_live) {
         pr_info("sehide: absorb class mismatch blob=%u live=%u, dropped\n",
                 ncls_blob, ncls_live);
-        se_free(buf);
+        se_free(pol);
         goto drop;
     }
 
@@ -983,7 +1059,7 @@ int se_absorb_blob(const se_u8 *blob, se_u32 blen)
     if (g_rp_mirror_len && blen < g_rp_mirror_len) {
         pr_info("sehide: /load stale blob dropped (len=%u < mirror=%u)\n",
                 blen, g_rp_mirror_len);
-        se_free(buf);
+        se_free(pol);
         goto drop;
     }
 
@@ -991,12 +1067,14 @@ int se_absorb_blob(const se_u8 *blob, se_u32 blen)
     se_mirror_capture(buf);
 
     if (se_stamp_rules(buf)) {
-        se_free(buf);
+        se_free(pol);
         goto drop;
     }
     se_stamp_copy_extras(buf);
 
-    se_retire_copy(buf);
+    L.copy_pol_ok = hdr_ok;
+    se_retire_copy(buf, pol);
+    se_compute_note_swap(buf);
     /* Copy changed: drop cached AVC decisions built from the old copy. */
     se_avc_flush_after_recal();
     pr_info("sehide: /load absorbed into copy (len=%u classes=%u)\n",

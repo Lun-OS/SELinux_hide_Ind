@@ -220,7 +220,7 @@ int se_parse_ctx(char *buf, void *ctxbuf)
 int se_ctx_to_sid(const char *s, se_u32 *sid_out)
 {
     char buf[64];
-    se_u8 ctx[SE_CTX_BUF];
+    se_u8 ctx[SE_CTX_BUF] __attribute__((aligned(8)));
     se_ulong n = strlen(s);
     se_u32 sid = 0;
     int rc;
@@ -338,7 +338,7 @@ int se_compute_av(void *sctx, void *tctx, se_u32 tclass,
     se_u32 sctype;
     void *pdb = L.copy;   /* 特权查询答副本（对齐 LKM ksu_se_compute_av） */
 
-    if (!p_compute_av || !pdb)
+    if (!pdb || (!se_compute_ready() && !p_compute_av))
         return -1;
 
     memset(avd, 0, sizeof(avd));
@@ -387,8 +387,27 @@ int se_compute_av(void *sctx, void *tctx, se_u32 tclass,
         }
     }
 
-    ((void (*)(void *, void *, void *, se_u32, void *, void *))p_compute_av)
-        (pdb, sctx, tctx, tclass, avd, 0);
+    {
+        struct se_avd nd;
+        int own = 0;
+
+        if (se_compute_ready()) {
+            memset(&nd, 0, sizeof(nd));
+            nd.auditdeny = 0xffffffffu;
+            if (se_compute_av_copy(pdb, sctx, tctx, tclass, &nd, 0)) {
+                se_wr32(avd, nd.allowed);
+                se_wr32(avd + 4, nd.auditallow);
+                se_wr32(avd + 8, nd.auditdeny);
+                own = 1;
+            }
+        }
+        if (!own) {
+            if (!p_compute_av)
+                return -1;
+            ((void (*)(void *, void *, void *, se_u32, void *, void *))p_compute_av)
+                (pdb, sctx, tctx, tclass, avd, 0);
+        }
+    }
 
     g_avd[0] = se_rd32(avd);        /* allowed    */
     g_avd[1] = se_rd32(avd + 4);    /* auditallow */
@@ -414,7 +433,8 @@ int se_compute_av(void *sctx, void *tctx, se_u32 tclass,
 void se_selftest(void)
 {
     se_u32 cls = 0, allowed = 0, flags = 0;
-    se_u8 sctx[SE_CTX_BUF], tctx[SE_CTX_BUF];
+    se_u8 sctx[SE_CTX_BUF] __attribute__((aligned(8)));
+    se_u8 tctx[SE_CTX_BUF] __attribute__((aligned(8)));
     char buf[64];
     char out[128];
     int rc;

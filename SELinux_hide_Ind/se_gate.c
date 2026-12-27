@@ -78,7 +78,8 @@ se_access_write_priv(void *file, char *ubuf, se_ulong size)
     char kbuf[512];
     char out[160];
     char *sc, *tc, *cs;
-    se_u8 sctx[SE_CTX_BUF], tctx[SE_CTX_BUF];
+    se_u8 sctx[SE_CTX_BUF] __attribute__((aligned(8)));
+    se_u8 tctx[SE_CTX_BUF] __attribute__((aligned(8)));
     se_u32 cls = 0, allowed = 0, flags = 0;
     se_u32 av5[5];   /* se_compute_av 栈上出参——g_avd 是全局，并发查询互踩 */
     int n, len;
