@@ -632,6 +632,18 @@ static void se_stamp_outbound_one(void *pdb, se_u32 type)
     }
 }
 
+static void se_stamp_domain_attrs(void *pdb, se_u32 type)
+{
+    if (!pdb || !type)
+        return;
+    /* 对齐 KernelSU apply_kernelsu_rules：
+     * domain / mlstrustedsubject / netdomain / bluetoothdomain。 */
+    se_copy_add_attr(pdb, type, "domain");
+    se_copy_add_attr(pdb, type, "mlstrustedsubject");
+    se_copy_add_attr(pdb, type, "netdomain");
+    se_copy_add_attr(pdb, type, "bluetoothdomain");
+}
+
 int se_stamp_rules(void *pdb)
 {
     se_u32 comp_type = 0, su_type = 0;
@@ -648,6 +660,10 @@ int se_stamp_rules(void *pdb)
         return -1;
     if (se_type_val_at(pdb, "su", &su_type))
         su_type = 0;
+
+    se_stamp_domain_attrs(pdb, comp_type);
+    if (su_type && su_type != comp_type)
+        se_stamp_domain_attrs(pdb, su_type);
 
     se_stamp_outbound_one(pdb, comp_type);
     if (su_type && su_type != comp_type)
@@ -840,8 +856,9 @@ static void se_stamp_all_classes(void *pdb, se_u32 src, se_u32 tgt)
 
 static void se_stamp_inbound_one(void *buf, se_u32 comp_type)
 {
-    /* inbound 半边盖章：domain / init / servicemanager / logd /
-     * hwservicemanager / system_server -> 组件域。 */
+    /* inbound 半边盖章：对齐 KernelSU rules.c apply_kernelsu_rules
+     * 的 ksu 域规则（domain / init / servicemanager / logd /
+     * hwservicemanager / system_server -> 组件域）。 */
     {
         se_u32 dom = 0, t = 0;
         se_u32 search = (kver >= SE_KVER_510) ? (1u << 28) : (1u << 23);
@@ -916,11 +933,13 @@ static void se_stamp_copy_extras(void *buf)
     if (L.su_type && L.su_type != comp_type)
         se_stamp_inbound_one(buf, L.su_type);
 
-    /* permissive 位（对象 = 生态组件域；live 零写入） */
-    if (comp_type && L.perm)
-        se_set_permissive(buf, L.perm, comp_type);
-    else if (L.su_type && L.perm)
-        se_set_permissive(buf, L.perm, L.su_type);
+    /* permissive 位（对象 = 生态组件域与 su 域；live 零写入） */
+    if (L.perm) {
+        if (comp_type)
+            se_set_permissive(buf, L.perm, comp_type);
+        if (L.su_type && L.su_type != comp_type)
+            se_set_permissive(buf, L.perm, L.su_type);
+    }
 
     /* 对齐内核 security_load_policy 流程（services.c:3132
      * policydb_read 之后调 evaluate_cond_nodes）。幂等防御性重评估。

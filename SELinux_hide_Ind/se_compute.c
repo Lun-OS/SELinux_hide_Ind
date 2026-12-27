@@ -1397,6 +1397,125 @@ static int se_derive_constraints(const se_u8 *copy)
     return 0;
 }
 
+struct se_type_set {
+    struct se_ebmap types;
+};
+
+/*
+ * 对齐 KernelSU add_typeattribute_raw：把 type 加入属性 attr 的成员关系，
+ * 同时展开约束表达式 e->names，使 CEXPR_NAMES 约束按属性成员生效。
+ * 仅用于副本策略构造期；失败返回 -1，不半改。
+ */
+int se_copy_add_attr(void *pdb, se_u32 type, const char *attr_name)
+{
+    const se_u8 *copy = (const se_u8 *)pdb;
+    se_u32 atv = 0, ncls, ntyp, lim, off;
+    se_u32 names_off, class_arr_off, coff;
+    se_u32 found_off = 0, found_cnt = 0;
+    int found_flex = 0, flex = 0;
+    struct se_ebmap *m = 0;
+    void *class_arr;
+    se_u32 c;
+
+    if (!pdb || !type || !attr_name || !p_ebitmap_set)
+        return -1;
+    if (se_type_val_at(pdb, attr_name, &atv) || !atv)
+        return -1;
+    ncls = se_sym_nprim(copy, 1u);
+    ntyp = se_sym_nprim(copy, 3u);
+    if (!L.symtab_off || !L.symtab_stride || !L.sym_num ||
+        !ncls || !ntyp || type > ntyp)
+        return -1;
+    lim = SE_POL_BUF - L.pdb_off;
+    if (lim > SE_PDB_BUF)
+        lim = SE_PDB_BUF;
+    for (off = 0; off + 8u <= lim; off += 8u) {
+        if (!se_try_attr_map(copy, off, ntyp, &flex))
+            continue;
+        found_cnt++;
+        if (found_cnt == 1u) {
+            found_off = off;
+            found_flex = flex;
+        }
+    }
+    if (found_cnt != 1u)
+        return -1;
+
+    if (!found_flex) {
+        struct se_ebmap *arr =
+            (struct se_ebmap *)se_ldp(copy + found_off);
+
+        if (!arr || !se_kptr_ok((se_u64)(se_ulong)arr))
+            return -1;
+        m = &arr[type - 1u];
+    } else {
+        void *arr = se_ldp(copy + found_off);
+
+        if (!arr || !p_flex_get)
+            return -1;
+        m = (struct se_ebmap *)
+            ((void *(*)(void *, se_u32))p_flex_get)(arr, type - 1u);
+        if (!m)
+            return -1;
+    }
+
+    names_off = L.symtab_off + L.sym_num * L.symtab_stride;
+    class_arr_off = names_off + 64u;
+    coff = SE_CD_CONSTRAINTS_BASE + L.symtab_stride;
+    if (coff < 32u || coff > 128u || class_arr_off + 8u > lim)
+        return -1;
+    class_arr = se_ldp(copy + class_arr_off);
+    if (!class_arr || !se_kptr_ok((se_u64)(se_ulong)class_arr))
+        return -1;
+
+    /* 先校验全部 class 的 constraints 链，避免布局漂移时半改。 */
+    for (c = 1u; c <= ncls; c++) {
+        void *cd = se_ldp((const se_u8 *)class_arr +
+                          (se_u64)(c - 1u) * 8u);
+        struct se_cnode *cn;
+
+        if (!cd || !se_kptr_ok((se_u64)(se_ulong)cd))
+            return -1;
+        cn = (struct se_cnode *)se_ldp((const se_u8 *)cd + coff);
+        if (cn && !se_cnode_ok((se_u64)(se_ulong)cn))
+            return -1;
+    }
+
+    if (((int (*)(void *, se_ulong, int))p_ebitmap_set)
+            (m, (se_ulong)atv, 1))
+        return -1;
+
+    for (c = 1u; c <= ncls; c++) {
+        void *cd = se_ldp((const se_u8 *)class_arr +
+                          (se_u64)(c - 1u) * 8u);
+        struct se_cnode *cn =
+            (struct se_cnode *)se_ldp((const se_u8 *)cd + coff);
+        se_u32 guard = 0;
+
+        for (; cn; cn = cn->next) {
+            struct se_cexpr *e;
+
+            if (++guard > SE_CHAIN_MAX || !se_kptr_ok((se_u64)(se_ulong)cn))
+                return -1;
+            for (e = cn->expr; e; e = e->next) {
+                struct se_type_set *ts;
+
+                if (e->expr_type != SE_CEXPR_NAMES)
+                    continue;
+                ts = (struct se_type_set *)e->type_names;
+                if (!ts || !se_kptr_ok((se_u64)(se_ulong)ts))
+                    continue;
+                if (eb_get_bit(&ts->types, atv - 1u)) {
+                    if (((int (*)(void *, se_ulong, int))p_ebitmap_set)
+                            (&e->names, (se_ulong)(type - 1u), 1))
+                        return -1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 void se_compute_note_swap(void *pdb)
 {
     if (!C.ok || !pdb)

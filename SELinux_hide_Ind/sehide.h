@@ -481,6 +481,7 @@ se_u32 se_sym_nprim(const se_u8 *pdb, se_u32 idx);
 void se_retire_copy(void *fresh, void *fresh_base);
 int se_native_state_make(void *pol_base, se_u8 *out);
 se_u32 se_copy_attrs(void *pdb, se_u32 *out, se_u32 cap);
+int se_copy_add_attr(void *pdb, se_u32 type, const char *attr_name);
 int se_build_copy(void);
 int se_stamp_rules(void *pdb);
 int se_absorb_blob(const se_u8 *blob, se_u32 blen);
